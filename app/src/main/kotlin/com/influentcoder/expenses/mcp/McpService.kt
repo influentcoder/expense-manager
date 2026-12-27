@@ -18,10 +18,12 @@ import com.influentcoder.expenses.BuildConfig
 import com.influentcoder.expenses.R
 import com.influentcoder.expenses.app
 import com.influentcoder.expenses.data.ExpenseDb
+import com.influentcoder.expenses.data.Rates
 import com.influentcoder.expenses.ui.MainActivity
 import java.io.IOException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 
 /**
  * Hosts the MCP server. A foreground service, because Android would otherwise freeze the app
@@ -36,7 +38,12 @@ class McpService : Service() {
         if (server == null) {
             try {
                 val handler = McpHandler(Tools(app.repo, getDatabasePath(ExpenseDb.NAME)), BuildConfig.VERSION_NAME) { app.prefs.mcpToken.value }
-                server = HttpServer(PORT, handler::handle)
+                server = HttpServer(PORT) { request ->
+                    handler.handle(request).also {
+                        // The app itself may not be opened for days, so keep exchange rates current from here too.
+                        if (it.status == 200) app.scope.launch { Rates.refreshIfStale(app.repo) }
+                    }
+                }
                 _status.value = Status.Running
             } catch (e: IOException) {
                 _status.value = Status.Failed(e.message ?: "Could not open port $PORT")
