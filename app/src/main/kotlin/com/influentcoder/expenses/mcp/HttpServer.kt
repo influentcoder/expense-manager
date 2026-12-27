@@ -28,18 +28,19 @@ class HttpServer(port: Int, private val handle: (HttpRequest) -> HttpResponse) :
 
     val port: Int get() = server.localPort
 
-    init {
-        Thread({
-            while (!server.isClosed) {
-                val s = try { server.accept() } catch (_: IOException) { continue }
-                open += s
-                try { pool.execute { serve(s) } } catch (_: java.util.concurrent.RejectedExecutionException) { drop(s) }
-            }
-        }, "mcp-accept").apply { isDaemon = true }.start()
-    }
+    private val acceptor = Thread({
+        while (!server.isClosed) {
+            val s = try { server.accept() } catch (_: IOException) { continue }
+            open += s
+            try { pool.execute { serve(s) } } catch (_: java.util.concurrent.RejectedExecutionException) { drop(s) }
+        }
+    }, "mcp-accept").apply { isDaemon = true; start() }
 
+    /** Once this returns, nothing can connect and no open connection is served any more. */
     override fun close() {
         server.close()
+        // The port stays open until the thread blocked in accept() has let go of it.
+        acceptor.join(1_000)
         synchronized(open) { open.toList() }.forEach(::drop)
         pool.shutdown()
     }
