@@ -47,14 +47,15 @@ Needs JDK 17+ and the Android SDK (platform 37.1, build tools 37).
 ./gradlew testDebugUnitTest   # add -Pscreenshots for PNGs of each screen in app/build/screenshots
 ```
 
-Android only installs an update signed with the same key as the installed app. Put the key in `release.jks` and
-describe it in `keystore.properties` (neither is committed):
+## Releasing
 
-```
-storeFile=release.jks
-storePassword=...
-keyAlias=expenses
-keyPassword=...
-```
+The [Release](.github/workflows/release.yml) workflow tests, signs and publishes an APK to GitHub Releases on every
+push to `main`, or when started by hand under Actions. [Obtainium](https://github.com/ImranR98/Obtainium) on the phone,
+pointed at this repository, installs updates from there.
 
-Without them, the release build is signed with the machine's debug key.
+Android only installs an update signed with the same key as the installed app. The key is kept in two repository
+secrets: `KEYSTORE_BASE64`, the key store as base64 (`base64 -w0 release.jks`), and `KEYSTORE_PASSWORD`.
+
+To sign a local build with it, put the key store in `release.jks` and describe it in `keystore.properties`
+(`storeFile`, `storePassword`, `keyAlias`, `keyPassword`; neither file is committed). Without them, local release
+builds are signed with the machine's debug key and won't install over a published one.

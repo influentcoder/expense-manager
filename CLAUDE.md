@@ -14,6 +14,8 @@ Conventions:
 - Changing an entity needs a version bump in `ExpenseDb` and a migration: there is real data on a phone.
 - Opening the app and saving must stay instant. Don't put work before the first frame or block saving on the network.
 
+- A push to `main` publishes a release that installs on the phone, so only finished work belongs there.
+
 Commands:
 
 - `./gradlew testDebugUnitTest` runs everything on the JVM (Robolectric); `-Pscreenshots` also writes `app/build/screenshots`.

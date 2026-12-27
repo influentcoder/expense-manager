@@ -19,8 +19,9 @@ android {
         applicationId = "com.influentcoder.expenses"
         minSdk = 29
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        // Set by the release workflow.
+        versionCode = providers.gradleProperty("versionCode").orNull?.toInt() ?: 1
+        versionName = providers.gradleProperty("versionName").orNull ?: "0.1.0"
     }
 
     signingConfigs {
