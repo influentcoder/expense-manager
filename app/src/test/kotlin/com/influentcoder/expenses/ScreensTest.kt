@@ -1,0 +1,140 @@
+package com.influentcoder.expenses
+
+import androidx.compose.material3.Surface
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import com.github.takahirom.roborazzi.captureRoboImage
+import com.influentcoder.expenses.data.Kind
+import com.influentcoder.expenses.data.Txn
+import com.influentcoder.expenses.ui.ExpensesTheme
+import com.influentcoder.expenses.ui.Main
+import com.influentcoder.expenses.ui.MainViewModel
+import java.time.LocalDate
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+/** Drives the real screens over a real database. */
+@RunWith(RobolectricTestRunner::class)
+@Config(qualifiers = "w411dp-h891dp-xhdpi")
+class ScreensTest {
+    @get:Rule val compose = createComposeRule()
+    private lateinit var vm: MainViewModel
+
+    @Before fun setUp() {
+        vm = MainViewModel(RuntimeEnvironment.getApplication().app.repo)
+        runBlocking { vm.repo.fixture() }
+    }
+
+    private fun show(dark: Boolean = false) {
+        compose.setContent { ExpensesTheme(dark, dynamic = false) { Surface { Main(vm) } } }
+        await("Bank")
+    }
+
+    private fun await(text: String) = compose.waitUntil(5_000) { compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty() }
+    private fun tap(text: String) { await(text); compose.onNodeWithText(text).performClick() }
+    private fun type(s: String) = s.forEach { c -> compose.onNode(hasText(c.toString()) and androidx.compose.ui.test.hasClickAction()).performClick() }
+    private fun shot(name: String) { compose.waitForIdle(); compose.onRoot().captureRoboImage("build/screenshots/$name.png") }
+    private fun all(): List<Txn> = runBlocking { vm.repo.between(LocalDate.MIN.withYear(1), LocalDate.MAX.withYear(9999)).first() }
+    private fun awaitCount(n: Int) = compose.waitUntil(5_000) { compose.waitForIdle(); all().size == n }
+
+    @Test fun `amount then category saves, and undo removes it`() {
+        show()
+        type("12.5")
+        tap("Food")
+        tap("Groceries")
+        awaitCount(1)
+        val t = all().single()
+        assertEquals(1250L to "Food/Groceries", t.amount to runBlocking { vm.repo.currentBook() }.path(t.categoryId))
+        tap("Undo")
+        awaitCount(0)
+    }
+
+    @Test fun `category then amount works too, and so does no category`() {
+        show()
+        tap("Other")
+        type("7")
+        compose.onNodeWithContentDescription("Save").performClick()
+        awaitCount(1)
+        type("3")
+        compose.onNodeWithContentDescription("Save").performClick()
+        awaitCount(2)
+        assertEquals(setOf("Other", null), all().map { runBlocking { vm.repo.currentBook() }.path(it.categoryId) }.toSet())
+    }
+
+    @Test fun `transfer between currencies`() {
+        show()
+        tap("Transfer")
+        type("100")
+        compose.onAllNodesWithText("Yen")[1].performClick()
+        await("≈ 16000 JPY")
+        shot("transfer")
+        compose.onNodeWithContentDescription("Save").performClick()
+        awaitCount(1)
+        assertEquals(Kind.TRANSFER to 16_000L, all().single().let { it.kind to it.toAmount })
+    }
+
+    @Test fun `edit and delete`() {
+        runBlocking { vm.repo.sampleData() }
+        show()
+        compose.onNodeWithText("Activity").performClick()
+        await("Ramen")
+        shot("activity")
+        compose.onNodeWithText("Ramen").performClick()
+        await("JPY ▾")
+        shot("edit")
+        val before = all().size
+        compose.onNodeWithContentDescription("Delete").performClick()
+        awaitCount(before - 1)
+        tap("Undo")
+        awaitCount(before)
+    }
+
+    @Test fun screens() {
+        runBlocking { vm.repo.sampleData() }
+        show()
+        await("Subscriptions")
+        type("24.9")
+        shot("add")
+        tap("Food")
+        await("All Food")
+        shot("add-sub")
+        compose.onNodeWithText("Accounts").performClick()
+        await("Total")
+        shot("accounts")
+        compose.onNodeWithText("Settings").performClick()
+        compose.onNodeWithText("MCP server").assertIsDisplayed()
+        shot("settings")
+    }
+
+    @Test fun dark() {
+        runBlocking { vm.repo.sampleData() }
+        show(dark = true)
+        await("Subscriptions")
+        shot("add-dark")
+        compose.onNodeWithText("Activity").performClick()
+        await("Ramen")
+        shot("activity-dark")
+    }
+
+    @Test @Config(qualifiers = "w360dp-h640dp-xhdpi") fun `fits a small phone`() {
+        show()
+        type("5")
+        compose.onNodeWithContentDescription("Save").assertIsDisplayed()
+        compose.onNodeWithText("Food").assertIsDisplayed()
+        shot("add-small")
+    }
+}

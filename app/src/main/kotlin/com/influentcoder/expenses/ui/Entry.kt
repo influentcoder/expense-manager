@@ -1,0 +1,154 @@
+package com.influentcoder.expenses.ui
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.influentcoder.expenses.data.Account
+import com.influentcoder.expenses.data.Book
+import com.influentcoder.expenses.data.Kind
+import com.influentcoder.expenses.data.Money
+import com.influentcoder.expenses.data.Txn
+import java.time.LocalDate
+
+/**
+ * State of the entry form, for a new transaction or for editing [original].
+ *
+ * There are up to two amounts: the one entered, and, when another currency is involved, the one
+ * that reaches the account. The second follows the exchange rate until it is typed over.
+ */
+class Entry(val original: Txn? = null, lastAccount: Long = 0) {
+    var kind by mutableStateOf(original?.kind ?: Kind.EXPENSE)
+    var accountId by mutableStateOf(original?.accountId ?: lastAccount)
+    var toAccountId by mutableStateOf(original?.toAccountId)
+    var categoryId by mutableStateOf(original?.categoryId)
+    var date: LocalDate? by mutableStateOf(original?.date) // null: today, whenever that is at save time
+    var note by mutableStateOf(original?.note ?: "")
+
+    /** Purchase currency when it isn't the account's. */
+    var foreign by mutableStateOf(original?.origCurrency)
+    var amount by mutableStateOf("")
+        private set
+
+    /** Null while it follows the exchange rate. */
+    var second by mutableStateOf<String?>(null)
+        private set
+    var editingSecond by mutableStateOf(false)
+
+    private var loaded = original == null
+
+    /** Fills in amounts, which can't be shown before the account's currency is known. */
+    fun load(book: Book) {
+        val t = original
+        if (loaded || t == null) return
+        loaded = true
+        val currency = book.account(t.accountId)?.currency ?: return
+        amount = text(t.origAmount ?: t.amount, t.origCurrency ?: currency)
+        second = when {
+            t.origCurrency != null -> text(t.amount, currency)
+            t.kind == Kind.TRANSFER -> book.account(t.toAccountId)?.let { text(t.toAmount!!, it.currency) }
+            else -> null
+        }
+    }
+
+    fun account(book: Book): Account? = book.account(accountId)?.takeIf { !it.archived || original != null } ?: book.activeAccounts.firstOrNull()
+
+    fun currency(book: Book): String =
+        foreign?.takeIf { kind != Kind.TRANSFER } ?: account(book)?.currency ?: book.home
+
+    fun secondCurrency(book: Book): String? {
+        val other = if (kind == Kind.TRANSFER) book.account(toAccountId)?.currency else account(book)?.currency
+        return other?.takeIf { it != currency(book) }
+    }
+
+    fun minor(book: Book): Long = parse(amount, currency(book))
+
+    /** The second amount, typed or converted; null if there is no exchange rate to convert with. */
+    fun secondMinor(book: Book): Long? {
+        val to = secondCurrency(book) ?: return null
+        return second?.let { parse(it, to) } ?: book.convert(minor(book), currency(book), to, date ?: LocalDate.now())
+    }
+
+    fun press(key: Char, book: Book) {
+        val digits = Money.digits(if (editingSecond) secondCurrency(book) ?: return else currency(book))
+        val old = if (editingSecond) second ?: "" else amount
+        set(append(old, key, digits))
+    }
+
+    fun backspace() = set((if (editingSecond) second ?: "" else amount).dropLast(1))
+    fun clear() = set("")
+
+    private fun set(s: String) {
+        if (editingSecond) {
+            second = s.ifEmpty { null }
+        } else {
+            amount = s
+            second = null
+        }
+    }
+
+    fun changeKind(k: Kind) {
+        if (k == kind) return
+        kind = k
+        categoryId = null
+        resetSecond()
+    }
+
+    fun changeAccount(id: Long) {
+        accountId = id
+        if (toAccountId == id) toAccountId = null
+        resetSecond()
+    }
+
+    fun changeToAccount(id: Long) {
+        toAccountId = id
+        resetSecond()
+    }
+
+    fun changeCurrency(code: String, book: Book) {
+        foreign = code.takeIf { it != account(book)?.currency }
+        val decimals = Money.digits(code)
+        if (amount.substringAfter('.', "").length > decimals) {
+            amount = if (decimals == 0) amount.substringBefore('.') else amount.substringBefore('.') + "." + amount.substringAfter('.').take(decimals)
+        }
+        resetSecond()
+    }
+
+    private fun resetSecond() {
+        second = null
+        editingSecond = false
+    }
+
+    /** Null while something needed is missing. */
+    fun toTxn(book: Book): Txn? {
+        val account = account(book) ?: return null
+        val entered = minor(book).takeIf { it > 0 } ?: return null
+        val converted = if (secondCurrency(book) != null) secondMinor(book)?.takeIf { it > 0 } ?: return null else null
+        val base = original ?: Txn(kind = kind, date = LocalDate.now(), accountId = 0, amount = 0)
+        val t = base.copy(kind = kind, date = date ?: LocalDate.now(), accountId = account.id, note = note)
+        if (kind == Kind.TRANSFER) {
+            val to = book.account(toAccountId)?.takeIf { it.id != account.id } ?: return null
+            return t.copy(amount = entered, toAccountId = to.id, toAmount = converted ?: entered, categoryId = null)
+        }
+        return t.copy(
+            amount = converted ?: entered,
+            categoryId = categoryId,
+            origAmount = entered.takeIf { converted != null },
+            origCurrency = currency(book).takeIf { converted != null },
+        )
+    }
+
+    companion object {
+        fun append(old: String, key: Char, decimals: Int): String = when {
+            key == '.' -> if (decimals == 0 || '.' in old) old else old.ifEmpty { "0" } + "."
+            '.' in old -> if (old.substringAfter('.').length < decimals) old + key else old
+            old == "0" -> key.toString()
+            old.length >= 10 -> old
+            else -> old + key
+        }
+
+        fun parse(s: String, currency: String): Long =
+            s.removeSuffix(".").toBigDecimalOrNull()?.let { runCatching { Money.toMinor(it, currency) }.getOrNull() } ?: 0
+
+        private fun text(minor: Long, currency: String): String = Money.toDecimal(minor, currency).toPlainString()
+    }
+}

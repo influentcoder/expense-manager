@@ -1,0 +1,5 @@
+<!-- The ledger is backed up; the AI access token is not. -->
+<data-extraction-rules>
+    <cloud-backup><exclude domain="sharedpref" path="mcp.xml"/></cloud-backup>
+    <device-transfer><exclude domain="sharedpref" path="mcp.xml"/></device-transfer>
+</data-extraction-rules>

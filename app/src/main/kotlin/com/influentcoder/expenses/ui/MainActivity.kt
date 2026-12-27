@@ -1,0 +1,171 @@
+package com.influentcoder.expenses.ui
+
+import android.content.Intent
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.influentcoder.expenses.R
+import com.influentcoder.expenses.app
+import com.influentcoder.expenses.data.Book
+import com.influentcoder.expenses.data.Money
+import com.influentcoder.expenses.data.Rates
+import com.influentcoder.expenses.data.Repo
+import com.influentcoder.expenses.data.Txn
+import com.influentcoder.expenses.mcp.McpService
+import kotlinx.coroutines.launch
+
+enum class Tab(val label: String, val icon: Int) {
+    Add("Add", R.drawable.ic_add),
+    Activity("Activity", R.drawable.ic_list),
+    Accounts("Accounts", R.drawable.ic_wallet),
+    Settings("Settings", R.drawable.ic_tune),
+}
+
+class MainActivity : ComponentActivity() {
+    private val requestedTab = mutableStateOf<Tab?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            ExpensesTheme {
+                val vm = viewModel { MainViewModel(app.repo) }
+                requestedTab.value?.let { vm.open(it); requestedTab.value = null }
+                Main(vm)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == ACTION_ADD) requestedTab.value = Tab.Add
+    }
+
+    override fun onStart() {
+        super.onStart()
+        lifecycleScope.launch { Rates.refreshIfStale(app.repo) }
+        McpService.startIfEnabled(this)
+    }
+
+    companion object {
+        const val ACTION_ADD = "com.influentcoder.expenses.ADD"
+    }
+}
+
+class MainViewModel(val repo: Repo) : ViewModel() {
+    var tab by mutableStateOf(Tab.Add)
+        private set
+    var draft by mutableStateOf(Entry(lastAccount = repo.prefs.lastAccount))
+        private set
+
+    /** Transaction being edited, shown over the current tab. */
+    var edited by mutableStateOf<Entry?>(null)
+        private set
+    val snackbar = SnackbarHostState()
+
+    fun open(t: Tab) {
+        edited = null
+        tab = t
+    }
+
+    fun edit(t: Txn) { edited = Entry(t) }
+    fun closeEditor() { edited = null }
+
+    fun save(entry: Entry, book: Book) {
+        val t = entry.toTxn(book) ?: return
+        // The form is ready for the next entry at once; the write takes a few milliseconds behind it.
+        if (entry.original == null) draft = Entry(lastAccount = t.accountId) else edited = null
+        launch({ if (entry.original == null) draft = entry else edited = entry }) {
+            val id = repo.save(t)
+            repo.prefs.lastAccount = t.accountId
+            if (entry.original == null) {
+                val account = book.account(t.accountId)!!
+                val amount = Money.format(t.origAmount ?: t.amount, t.origCurrency ?: account.currency)
+                val what = book.account(t.toAccountId)?.let { "to ${it.name}" } ?: book.category(t.categoryId)?.name ?: "uncategorised"
+                offerUndo("Saved $amount · $what") { repo.delete(listOf(id)) }
+            }
+        }
+    }
+
+    fun delete(t: Txn) {
+        edited = null
+        launch {
+            repo.delete(listOf(t.id))
+            offerUndo("Deleted") { repo.save(t) }
+        }
+    }
+
+    fun launch(onError: () -> Unit = {}, block: suspend () -> Unit) = viewModelScope.launch {
+        try {
+            block()
+        } catch (e: IllegalArgumentException) {
+            onError()
+            snackbar.showSnackbar(e.message ?: "Something went wrong")
+        }
+    }
+
+    private suspend fun offerUndo(message: String, undo: suspend () -> Unit) {
+        snackbar.currentSnackbarData?.dismiss()
+        if (snackbar.showSnackbar(message, "Undo", duration = SnackbarDuration.Short) == SnackbarResult.ActionPerformed) undo()
+    }
+}
+
+@Composable
+fun Main(vm: MainViewModel) {
+    val loaded by vm.repo.book.collectAsStateWithLifecycle()
+    val empty = remember { Book(vm.repo.prefs.home.value) }
+    val book = loaded ?: empty
+    val edited = vm.edited
+
+    BackHandler(edited != null || vm.tab != Tab.Add) { if (edited != null) vm.closeEditor() else vm.open(Tab.Add) }
+
+    Scaffold(
+        snackbarHost = { SnackbarHost(vm.snackbar) },
+        bottomBar = {
+            if (edited == null) NavigationBar {
+                Tab.entries.forEach {
+                    NavigationBarItem(
+                        selected = vm.tab == it, onClick = { vm.open(it) },
+                        icon = { Icon(painterResource(it.icon), null) }, label = { Text(it.label) },
+                    )
+                }
+            }
+        },
+    ) { padding ->
+        Box(Modifier.padding(padding).fillMaxSize()) {
+            if (edited != null) EntryScreen(vm, edited, book)
+            else when (vm.tab) {
+                Tab.Add -> EntryScreen(vm, vm.draft, book)
+                Tab.Activity -> ActivityScreen(vm, book)
+                Tab.Accounts -> AccountsScreen(vm, book)
+                Tab.Settings -> SettingsScreen(vm, book)
+            }
+        }
+    }
+}

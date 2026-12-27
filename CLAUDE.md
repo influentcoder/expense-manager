@@ -1,0 +1,21 @@
+# Expenses
+
+Single-module Android app: Kotlin, Compose, Room 3, no DI framework or navigation library.
+
+- `data/`: `Repo` is the only way to read or write the ledger, and holds the validation rules. The UI and the MCP
+  tools both go through it, so put new rules there. `Book` is an immutable snapshot of accounts, categories and rates.
+- `mcp/`: `HttpServer` (loopback HTTP) → `McpHandler` (protocol) → `Tools` (what the AI can do); `McpService` hosts them.
+- `ui/`: `Entry` is the state of the add/edit form.
+
+Conventions:
+
+- Amounts are `Long` minor units, always positive; `Txn.kind` gives the direction. Use `Money` to convert, never `Double`.
+- Validation failures are `IllegalArgumentException` with a message fit for both the user and an AI client.
+- Changing an entity needs a version bump in `ExpenseDb` and a migration: there is real data on a phone.
+- Opening the app and saving must stay instant. Don't put work before the first frame or block saving on the network.
+
+Commands:
+
+- `./gradlew testDebugUnitTest` runs everything on the JVM (Robolectric); `-Pscreenshots` also writes `app/build/screenshots`.
+- `./gradlew testDebugUnitTest --tests '*McpTest.serve' -Pserve=60` keeps a server with sample data on port 8765 for
+  60 seconds, with its token in `app/build/mcp-token`, to try a real MCP client.
