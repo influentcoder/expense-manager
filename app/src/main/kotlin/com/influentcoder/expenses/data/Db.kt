@@ -1,6 +1,7 @@
 package com.influentcoder.expenses.data
 
 import android.content.Context
+import androidx.room3.AutoMigration
 import androidx.room3.Dao
 import androidx.room3.Database
 import androidx.room3.Insert
@@ -29,6 +30,16 @@ abstract class ExpenseDao {
     @Query("SELECT * FROM category ORDER BY id")
     abstract fun categories(): Flow<List<Category>>
 
+    @Query(
+        """SELECT p.*, (SELECT COUNT(*) FROM txn WHERE payeeId = p.id) AS uses,
+             (SELECT categoryId FROM txn WHERE payeeId = p.id AND kind = 'EXPENSE' AND categoryId IS NOT NULL
+              ORDER BY date DESC, id DESC LIMIT 1) AS expenseCategoryId,
+             (SELECT categoryId FROM txn WHERE payeeId = p.id AND kind = 'INCOME' AND categoryId IS NOT NULL
+              ORDER BY date DESC, id DESC LIMIT 1) AS incomeCategoryId
+           FROM payee p ORDER BY uses DESC, p.name""",
+    )
+    abstract fun payees(): Flow<List<PayeeInfo>>
+
     @Query("SELECT * FROM rate ORDER BY day")
     abstract fun rates(): Flow<List<Rate>>
 
@@ -55,7 +66,32 @@ abstract class ExpenseDao {
     @Update abstract suspend fun update(a: Account)
     @Insert abstract suspend fun insert(c: Category): Long
     @Update abstract suspend fun update(c: Category)
+    @Insert abstract suspend fun insert(p: Payee): Long
+    @Update abstract suspend fun update(p: Payee)
     @Insert(onConflict = OnConflictStrategy.REPLACE) abstract suspend fun putRates(r: List<Rate>)
+
+    /** Where [newPayees] has a name, creates that payee and uses it for the transaction at the same position. */
+    @Transaction
+    open suspend fun save(txns: List<Txn>, newPayees: List<String?>): List<Long> {
+        val created = HashMap<String, Long>()
+        return upsert(
+            txns.zip(newPayees) { t, name ->
+                if (name == null) t else t.copy(payeeId = created.getOrPut(name.lowercase()) { insert(Payee(name = name)) })
+            },
+        )
+    }
+
+    @Query("UPDATE txn SET payeeId = :to WHERE payeeId = :from")
+    abstract suspend fun movePayee(from: Long, to: Long)
+
+    @Query("DELETE FROM payee WHERE id = :id")
+    abstract suspend fun deletePayee(id: Long)
+
+    @Transaction
+    open suspend fun mergePayee(from: Long, into: Long) {
+        movePayee(from, into)
+        deletePayee(from)
+    }
 
     @Query("DELETE FROM rate WHERE currency IN (:currencies)")
     abstract suspend fun deleteRates(currencies: Collection<String>)
@@ -81,7 +117,11 @@ abstract class ExpenseDao {
     }
 }
 
-@Database(entities = [Account::class, Category::class, Txn::class, Rate::class], version = 1)
+@Database(
+    entities = [Account::class, Category::class, Payee::class, Txn::class, Rate::class],
+    version = 2,
+    autoMigrations = [AutoMigration(from = 1, to = 2)],
+)
 @ColumnTypeConverters(Converters::class)
 abstract class ExpenseDb : RoomDatabase() {
     abstract fun dao(): ExpenseDao

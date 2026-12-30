@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.influentcoder.expenses.data.Account
 import com.influentcoder.expenses.data.Book
+import com.influentcoder.expenses.data.Draft
 import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.Money
 import com.influentcoder.expenses.data.Txn
@@ -21,6 +22,9 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
     var accountId by mutableStateOf(original?.accountId ?: lastAccount)
     var toAccountId by mutableStateOf(original?.toAccountId)
     var categoryId by mutableStateOf(original?.categoryId)
+        private set
+    var payee by mutableStateOf("")
+        private set
     var date: LocalDate? by mutableStateOf(original?.date) // null: today, whenever that is at save time
     var note by mutableStateOf(original?.note ?: "")
 
@@ -36,11 +40,15 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
 
     private var loaded = original == null
 
-    /** Fills in amounts, which can't be shown before the account's currency is known. */
+    /** True while the category is one that came with the payee, not one that was picked. */
+    private var guessed = false
+
+    /** Fills in what only the book knows: the payee's name, and amounts, which depend on the account's currency. */
     fun load(book: Book) {
         val t = original
         if (loaded || t == null) return
         loaded = true
+        payee = book.payee(t.payeeId)?.name ?: ""
         val currency = book.account(t.accountId)?.currency ?: return
         amount = text(t.origAmount ?: t.amount, t.origCurrency ?: currency)
         second = when {
@@ -86,10 +94,28 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
         }
     }
 
-    fun changeKind(k: Kind) {
+    fun pickCategory(id: Long) {
+        categoryId = id
+        guessed = false
+    }
+
+    /** Brings along the category last used with this payee, unless one was picked already. */
+    fun changePayee(name: String, book: Book) {
+        payee = name
+        guessCategory(book)
+    }
+
+    private fun guessCategory(book: Book) {
+        if (categoryId != null && !guessed) return
+        categoryId = book.usualCategory(payee, kind)
+        guessed = categoryId != null
+    }
+
+    fun changeKind(k: Kind, book: Book) {
         if (k == kind) return
         kind = k
         categoryId = null
+        guessCategory(book)
         resetSecond()
     }
 
@@ -119,6 +145,8 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
     }
 
     /** Null while something needed is missing. */
+    fun toDraft(book: Book): Draft? = toTxn(book)?.let { Draft(it, payee) }
+
     fun toTxn(book: Book): Txn? {
         val account = account(book) ?: return null
         val entered = minor(book).takeIf { it > 0 } ?: return null

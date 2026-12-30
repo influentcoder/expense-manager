@@ -6,8 +6,11 @@ import android.os.CancellationSignal
 import com.influentcoder.expenses.data.Account
 import com.influentcoder.expenses.data.Book
 import com.influentcoder.expenses.data.Category
+import com.influentcoder.expenses.data.Draft
 import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.Money
+import com.influentcoder.expenses.data.Payee
+import com.influentcoder.expenses.data.PayeeInfo
 import com.influentcoder.expenses.data.Repo
 import com.influentcoder.expenses.data.Sum
 import com.influentcoder.expenses.data.Txn
@@ -45,7 +48,8 @@ class Tools(private val repo: Repo, private val dbFile: File) {
 
     val instructions = "The user's personal expense ledger, stored on this phone. Call get_overview first: it returns the " +
         "accounts, categories, home currency and today's date. Refer to accounts by name and categories as \"Food\" or " +
-        "\"Food/Groceries\". Amounts are decimal strings, always positive; `type` gives the direction."
+        "\"Food/Groceries\". Before using a payee that may be new, look for it with list_payees, so that each has a single " +
+        "spelling. Amounts are decimal strings, always positive; `type` gives the direction."
 
     private val all = listOf(
         Tool(
@@ -62,8 +66,9 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                 "to":{"type":"string","description":"Last date, YYYY-MM-DD"},
                 "account":{"type":"string","description":"Account name or id"},
                 "category":{"type":"string","description":"Category; a top-level one includes its sub-categories. \"none\" finds uncategorised ones"},
+                "payee":{"type":"string","description":"Payee name or id. \"none\" finds those without one"},
                 "type":{"type":"string","enum":["expense","income","transfer"]},
-                "text":{"type":"string","description":"Text contained in the note"},
+                "text":{"type":"string","description":"Text contained in the payee's name or the note"},
                 "limit":{"type":"integer","minimum":1,"maximum":500,"default":50},
                 "offset":{"type":"integer","minimum":0,"default":0}},"additionalProperties":false}""",
             readOnly = true,
@@ -99,7 +104,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                 "from":{"type":"string","description":"First date, YYYY-MM-DD"},
                 "to":{"type":"string","description":"Last date, YYYY-MM-DD; default today"},
                 "type":{"type":"string","enum":["expense","income"],"default":"expense"},
-                "group_by":{"type":"string","enum":["category","subcategory","month","account"],"default":"category"}},
+                "group_by":{"type":"string","enum":["category","subcategory","payee","month","account"],"default":"category"}},
                 "required":["from"],"additionalProperties":false}""",
             readOnly = true,
         ) { summarize(it) },
@@ -107,12 +112,25 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             "query",
             "Run one read-only SQLite SELECT for questions the other tools can't answer. Tables: " +
                 "account(id, name, currency, opening, archived); category(id, parentId, name, emoji, income, archived); " +
-                "txn(id, kind 'EXPENSE'|'INCOME'|'TRANSFER', date 'YYYY-MM-DD', accountId, amount, categoryId, toAccountId, toAmount, " +
+                "payee(id, name); txn(id, kind 'EXPENSE'|'INCOME'|'TRANSFER', date 'YYYY-MM-DD', accountId, amount, categoryId, payeeId, toAccountId, toAmount, " +
                 "origAmount, origCurrency, note, viaAi, createdAt); rate(currency, day, perEur). Amounts are positive integers in minor " +
                 "units (cents) of the account's currency, so don't add up different currencies. Returns at most 500 rows.",
             """{"type":"object","properties":{"sql":{"type":"string"}},"required":["sql"],"additionalProperties":false}""",
             readOnly = true,
         ) { query(it.need("sql")) },
+        Tool(
+            "list_payees",
+            "Payees, most used first, with the category last used for each.",
+            """{"type":"object","properties":{"text":{"type":"string","description":"Only names containing this"}},"additionalProperties":false}""",
+            readOnly = true,
+        ) { listPayees(it) },
+        Tool(
+            "rename_payee",
+            "Rename a payee everywhere. If the new name belongs to another payee, the two are merged, which can't be undone.",
+            """{"type":"object","properties":{"payee":{"type":"string","description":"Current name or id"},"name":{"type":"string","description":"New name"}},
+                "required":["payee","name"],"additionalProperties":false}""",
+            readOnly = false, destructive = true,
+        ) { renamePayee(it) },
         Tool(
             "save_account",
             "Create an account, or change the one given by id. Archiving hides it but keeps its history.",
@@ -194,13 +212,17 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         val kind = a.str("type")?.let(::kind)
         val uncategorised = a.str("category").equals("none", ignoreCase = true)
         val category = a.str("category")?.takeIf { !uncategorised }?.let { book.findCategory(it, null).id }
+        val noPayee = a.str("payee").equals("none", ignoreCase = true)
+        val payee = a.str("payee")?.takeIf { !noPayee }?.let { book.findPayee(it).id }
         val text = a.str("text")
         val found = repo.between(a.date("from") ?: LocalDate.of(1, 1, 1), a.date("to") ?: LocalDate.of(9999, 12, 31)).first().filter { t ->
             (account == null || t.accountId == account || t.toAccountId == account) &&
                 (kind == null || t.kind == kind) &&
                 (!uncategorised || (t.categoryId == null && t.kind != Kind.TRANSFER)) &&
                 (category == null || t.categoryId == category || book.category(t.categoryId)?.parentId == category) &&
-                (text == null || t.note.contains(text, ignoreCase = true))
+                (!noPayee || (t.payeeId == null && t.kind != Kind.TRANSFER)) &&
+                (payee == null || t.payeeId == payee) &&
+                (text == null || t.note.contains(text, true) || book.payee(t.payeeId)?.name.orEmpty().contains(text, true))
         }
         val offset = (a.long("offset") ?: 0).coerceAtLeast(0).toInt()
         val page = found.drop(offset).take((a.long("limit") ?: 50).coerceIn(1, 500).toInt())
@@ -212,23 +234,23 @@ class Tools(private val repo: Repo, private val dbFile: File) {
     }
 
     private suspend fun add(a: JsonObject): JsonObject = save(a) { item, book ->
-        item.toTxn(Txn(kind = Kind.EXPENSE, date = LocalDate.now(), accountId = 0, amount = 0, viaAi = true), book)
+        item.toDraft(Txn(kind = Kind.EXPENSE, date = LocalDate.now(), accountId = 0, amount = 0, viaAi = true), book)
     }
 
     private suspend fun update(a: JsonObject): JsonObject {
         val old = repo.txns(a.items("transactions").mapNotNull { it.long("id") }).associateBy { it.id }
         return save(a) { item, book ->
             val id = requireNotNull(item.long("id")) { "id is required" }
-            item.toTxn(requireNotNull(old[id]) { "No transaction with id $id" }, book)
+            item.toDraft(requireNotNull(old[id]) { "No transaction with id $id" }, book)
         }
     }
 
-    private suspend fun save(a: JsonObject, map: (JsonObject, Book) -> Txn): JsonObject {
+    private suspend fun save(a: JsonObject, map: (JsonObject, Book) -> Draft): JsonObject {
         val book = repo.currentBook()
-        val txns = a.items("transactions").mapIndexed { i, item ->
+        val drafts = a.items("transactions").mapIndexed { i, item ->
             try { map(item, book) } catch (e: IllegalArgumentException) { throw IllegalArgumentException("transactions[$i]: ${e.message}. Nothing was saved.") }
         }
-        val ids = repo.save(txns)
+        val ids = repo.save(drafts)
         val saved = repo.txns(ids).associateBy { it.id }
         val after = repo.currentBook()
         return buildJsonObject {
@@ -241,7 +263,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
     }
 
     /** Applies the fields present in the JSON on top of [base]. */
-    private fun JsonObject.toTxn(base: Txn, book: Book): Txn {
+    private fun JsonObject.toDraft(base: Txn, book: Book): Draft {
         val new = base.id == 0L
         val kind = str("type")?.let(::kind) ?: base.kind
         val account = str("account")?.let(book::findAccount)
@@ -250,10 +272,11 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             ?: book.activeAccounts.firstOrNull()
             ?: throw IllegalArgumentException("There is no account yet; create one with save_account")
         val date = date("date") ?: base.date
+        val payee = str("payee")
         val categoryId = when {
             kind == Kind.TRANSFER -> null
             "category" in this -> str("category")?.ifBlank { null }?.let { book.findCategory(it, kind == Kind.INCOME).id }
-            else -> base.categoryId?.takeIf { kind == base.kind }
+            else -> base.categoryId?.takeIf { kind == base.kind } ?: payee?.let { book.usualCategory(it, kind) }
         }
         val t = base.copy(kind = kind, date = date, accountId = account.id, categoryId = categoryId, note = str("note") ?: base.note)
 
@@ -266,7 +289,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                 ?: base.toAmount.takeIf { unchanged }
                 ?: book.convert(amount, account.currency, to.currency, date)
                 ?: throw IllegalArgumentException("No ${account.currency}-${to.currency} exchange rate; give to_amount")
-            return t.copy(amount = amount, toAccountId = to.id, toAmount = toAmount)
+            return Draft(t.copy(amount = amount, toAccountId = to.id, toAmount = toAmount))
         }
 
         val oldCurrency = base.origCurrency ?: book.account(base.accountId)?.currency
@@ -274,13 +297,13 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         require(Money.isValid(currency)) { "Unknown currency $currency" }
         val entered = dec("amount")?.let { Money.toMinor(it, currency) }
             ?: (base.origAmount ?: base.amount).also { require(currency == oldCurrency) { "Give amount when changing currency" } }
-        if (currency == account.currency) return t.copy(amount = entered, origAmount = null, origCurrency = null)
+        if (currency == account.currency) return Draft(t.copy(amount = entered, origAmount = null, origCurrency = null), payee)
         val unchanged = !new && account.id == base.accountId && currency == oldCurrency && entered == base.origAmount
         val charged = dec("account_amount")?.let { Money.toMinor(it, account.currency) }
             ?: base.amount.takeIf { unchanged }
             ?: book.convert(entered, currency, account.currency, date)
             ?: throw IllegalArgumentException("No $currency-${account.currency} exchange rate; give account_amount")
-        return t.copy(amount = charged, origAmount = entered, origCurrency = currency)
+        return Draft(t.copy(amount = charged, origAmount = entered, origCurrency = currency), payee)
     }
 
     private suspend fun delete(a: JsonObject): JsonObject {
@@ -303,6 +326,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         val by: (Txn) -> String = when (val g = a.str("group_by") ?: "category") {
             "category" -> { t -> book.topOf(t.categoryId)?.name ?: "Uncategorised" }
             "subcategory" -> { t -> book.path(t.categoryId) ?: "Uncategorised" }
+            "payee" -> { t -> book.payee(t.payeeId)?.name ?: "No payee" }
             "month" -> { t -> t.date.toString().take(7) }
             "account" -> { t -> book.account(t.accountId)!!.name }
             else -> throw IllegalArgumentException("Unknown group_by $g")
@@ -356,6 +380,23 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         else -> JsonPrimitive(getString(i))
     }
 
+    private suspend fun listPayees(a: JsonObject): JsonObject {
+        val book = repo.currentBook()
+        val found = book.payees.filter { it.payee.name.contains(a.str("text").orEmpty().trim(), ignoreCase = true) }
+        return buildJsonObject { putJsonArray("payees") { found.forEach { add(it.json(book)) } } }
+    }
+
+    private suspend fun renamePayee(a: JsonObject): JsonObject {
+        val id = repo.renamePayee(repo.currentBook().findPayee(a.need("payee")).id, a.need("name"))
+        val book = repo.currentBook()
+        return book.payees.first { it.payee.id == id }.json(book)
+    }
+
+    private fun PayeeInfo.json(book: Book) = buildJsonObject {
+        put("id", payee.id); put("name", payee.name); put("transactions", uses)
+        (expenseCategoryId ?: incomeCategoryId)?.let { put("usual_category", book.path(it)) }
+    }
+
     private suspend fun saveAccount(a: JsonObject): JsonObject {
         val book = repo.currentBook()
         val old = a.long("id")?.let { requireNotNull(book.account(it)) { "No account with id $it" } }
@@ -405,7 +446,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                 put("currency", t.origCurrency ?: currency)
                 if (t.origCurrency != null) { put("account_amount", t.amount.dec(currency)); put("account_currency", currency) }
                 book.account(t.toAccountId)?.let { put("to_account", it.name); put("to_amount", t.toAmount!!.dec(it.currency)); put("to_currency", it.currency) }
-                if (t.kind != Kind.TRANSFER) put("category", book.path(t.categoryId))
+                if (t.kind != Kind.TRANSFER) { put("payee", book.payee(t.payeeId)?.name); put("category", book.path(t.categoryId)) }
                 if (t.note.isNotEmpty()) put("note", t.note)
             }
         }
@@ -419,10 +460,11 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             "account_amount":{"type":["string","number"],"description":"Amount actually charged in the account's currency, if known, when `currency` differs"},
             "date":{"type":"string","description":"YYYY-MM-DD; default today"},
             "account":{"type":"string","description":"Account name or id; default the one used last. For a transfer, the source"},
-            "category":{"type":"string","description":"\"Food\", \"Food/Groceries\", \"Groceries\" or an id"},
+            "payee":{"type":"string","description":"Who was paid or, for income, who paid: a clean name such as \"Lidl\", not the raw text of a bank statement. Created if new; empty for none"},
+            "category":{"type":"string","description":"\"Food\", \"Food/Groceries\", \"Groceries\" or an id. If omitted, the one last used with the payee"},
             "to_account":{"type":"string","description":"Transfers only: destination account"},
             "to_amount":{"type":["string","number"],"description":"Transfers between currencies: amount received; default converted automatically"},
-            "note":{"type":"string","description":"Merchant or short description"}"""
+            "note":{"type":"string","description":"Anything worth adding, such as what was bought"}"""
     }
 }
 
@@ -432,6 +474,9 @@ private fun kind(s: String): Kind = Kind.entries.find { it.name.equals(s, ignore
 private fun Book.findAccount(ref: String): Account = accounts.find { it.name.equals(ref.trim(), ignoreCase = true) }
     ?: ref.toLongOrNull()?.let(::account)
     ?: throw IllegalArgumentException("No account \"$ref\"; accounts are: ${activeAccounts.joinToString { it.name }}")
+
+private fun Book.findPayee(ref: String): Payee = payee(ref)?.payee ?: payee(ref.toLongOrNull())
+    ?: throw IllegalArgumentException("No payee \"$ref\"; see list_payees")
 
 /** Matches "Top/Sub", a top-level name, a unique sub-category name, or an id. */
 private fun Book.findCategory(ref: String, income: Boolean?): Category {

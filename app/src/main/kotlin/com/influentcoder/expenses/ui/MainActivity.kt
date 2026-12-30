@@ -98,11 +98,12 @@ class MainViewModel(val repo: Repo) : ViewModel() {
     fun closeEditor() { edited = null }
 
     fun save(entry: Entry, book: Book) {
-        val t = entry.toTxn(book) ?: return
+        val draft = entry.toDraft(book) ?: return
+        val t = draft.txn
         // The form is ready for the next entry at once; the write takes a few milliseconds behind it.
-        if (entry.original == null) draft = Entry(lastAccount = t.accountId) else edited = null
-        launch({ if (entry.original == null) draft = entry else edited = entry }) {
-            val id = repo.save(t)
+        if (entry.original == null) this.draft = Entry(lastAccount = t.accountId) else edited = null
+        launch({ if (entry.original == null) this.draft = entry else edited = entry }) {
+            val id = repo.save(draft)
             repo.prefs.lastAccount = t.accountId
             if (entry.original == null) {
                 val account = book.account(t.accountId)!!

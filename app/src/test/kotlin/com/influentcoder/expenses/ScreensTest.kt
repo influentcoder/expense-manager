@@ -2,6 +2,7 @@ package com.influentcoder.expenses
 
 import androidx.compose.material3.Surface
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -9,6 +10,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.Txn
@@ -73,6 +75,45 @@ class ScreensTest {
         compose.onNodeWithContentDescription("Save").performClick()
         awaitCount(2)
         assertEquals(setOf("Other", null), all().map { runBlocking { vm.repo.currentBook() }.path(it.categoryId) }.toSet())
+    }
+
+    @Test fun `choosing a known payee fills in the category`() {
+        runBlocking { vm.repo.sampleData() }
+        show()
+        val before = all().size
+        type("9")
+        tap("Payee")
+        await("Who did you pay?")
+        compose.onNode(hasSetTextAction()).performTextInput("lid")
+        await("Add \"lid\"")
+        shot("payee")
+        tap("Lidl")
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("Who did you pay?").fetchSemanticsNodes().isEmpty() }
+        shot("add-payee")
+        compose.onNodeWithContentDescription("Save").performClick()
+        awaitCount(before + 1)
+        val book = runBlocking { vm.repo.currentBook() }
+        val t = all().maxBy { it.id }
+        assertEquals("Lidl" to "Food/Groceries", book.payee(t.payeeId)?.name to book.path(t.categoryId))
+    }
+
+    @Test fun `a new payee is created on save and can be merged`() {
+        runBlocking { vm.repo.sampleData() }
+        show()
+        type("4")
+        tap("Payee")
+        compose.onNode(hasSetTextAction()).performTextInput("Lidle")
+        tap("Add \"Lidle\"")
+        compose.onNodeWithContentDescription("Save").performClick()
+        compose.waitUntil(5_000) { compose.waitForIdle(); vm.repo.book.value?.payee("Lidle") != null }
+        compose.onNodeWithText("Settings").performClick()
+        tap("Payees")
+        await("Lidle")
+        shot("payees")
+        // Not through the dialog: a focused text field in one never goes idle under Robolectric.
+        runBlocking { vm.repo.renamePayee(vm.repo.currentBook().payee("Lidle")!!.payee.id, "lidl") }
+        compose.waitUntil(5_000) { compose.waitForIdle(); vm.repo.book.value?.payee("Lidle") == null }
+        assertEquals(3, vm.repo.book.value?.payee("Lidl")?.uses)
     }
 
     @Test fun `transfer between currencies`() {

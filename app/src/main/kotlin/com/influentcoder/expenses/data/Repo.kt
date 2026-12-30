@@ -11,13 +11,21 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/** A transaction to save, with its payee by name: null leaves the transaction's payee as it is, empty means none. */
+class Draft(val txn: Txn, val payee: String? = null)
 
 /** The one place that reads and writes the ledger, shared by the UI and the AI tools. */
 class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope) {
     private val fresh: Flow<Book> = flow {
         dao.seed(Seed.accounts(prefs.home.value), Seed.categories)
-        emitAll(combine(prefs.home, dao.accounts(), dao.categories(), dao.rates(), ::Book))
+        emitAll(combine(prefs.home, dao.accounts(), dao.categories(), dao.rates(), dao.payees(), ::Book))
     }.flowOn(Dispatchers.Default)
+
+    /** Held from reading the book to writing, so that two writers can't both create the same payee or account. */
+    private val writing = Mutex()
 
     /** Null until the first load. Kept hot for the life of the process, so screens open with data. */
     val book = fresh.stateIn(scope, SharingStarted.Eagerly, null)
@@ -29,30 +37,63 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
     fun frequentCategories(): Flow<List<Long>> = dao.frequentCategories(LocalDate.now().minusDays(60), 6)
     suspend fun txns(ids: List<Long>): List<Txn> = dao.txns(ids)
 
-    /** Inserts or updates all or nothing, and returns the ids in order. */
-    suspend fun save(txns: List<Txn>): List<Long> {
+    /** Inserts or updates all or nothing, creating payees that don't exist yet. Returns the ids in order. */
+    suspend fun save(drafts: List<Draft>): List<Long> = writing.withLock {
         val book = currentBook()
-        val ids = dao.upsert(txns.map { validate(it, book) })
-        return txns.mapIndexed { i, t -> if (t.id != 0L) t.id else ids[i] }
+        val newPayees = arrayOfNulls<String>(drafts.size)
+        val txns = drafts.mapIndexed { i, d ->
+            val name = d.payee?.let(::payeeName)?.takeIf { d.txn.kind != Kind.TRANSFER }
+            val known = name?.let(book::payee)
+            if (known == null && !name.isNullOrEmpty()) newPayees[i] = name
+            validate(if (name == null) d.txn else d.txn.copy(payeeId = known?.payee?.id), book)
+        }
+        val ids = dao.save(txns, newPayees.asList())
+        txns.mapIndexed { i, t -> if (t.id != 0L) t.id else ids[i] }
     }
 
-    suspend fun save(t: Txn): Long = save(listOf(t)).single()
+    suspend fun save(d: Draft): Long = save(listOf(d)).single()
+    suspend fun save(t: Txn): Long = save(Draft(t))
     suspend fun delete(ids: List<Long>) = dao.deleteTxns(ids)
 
-    suspend fun save(a: Account): Long {
+    /** Renames a payee. Given the name of another one, merges into that instead. Returns the id that remains. */
+    suspend fun renamePayee(id: Long, newName: String): Long = writing.withLock {
+        val book = currentBook()
+        requireNotNull(book.payee(id)) { "No payee with id $id" }
+        val name = payeeName(newName)
+        require(name.isNotEmpty()) { "Payee name is empty" }
+        val other = book.payee(name)?.payee
+        if (other != null && other.id != id) {
+            dao.mergePayee(from = id, into = other.id)
+            return other.id
+        }
+        dao.update(Payee(id, name))
+        id
+    }
+
+    suspend fun deletePayee(id: Long): Unit = writing.withLock {
+        val info = requireNotNull(currentBook().payees.find { it.payee.id == id }) { "No payee with id $id" }
+        require(info.uses == 0) { "${info.payee.name} has transactions, so it can't be deleted; rename it to another payee to merge them" }
+        dao.deletePayee(id)
+    }
+
+    private fun payeeName(raw: String): String = raw.trim().replace(Regex("\\s+"), " ").also {
+        require(it.length <= 100) { "Payee name is too long" }
+    }
+
+    suspend fun save(a: Account): Long = writing.withLock {
         val book = currentBook()
         val account = a.copy(name = a.name.trim())
         require(account.name.isNotEmpty()) { "Account name is empty" }
         require(Money.isValid(account.currency)) { "Unknown currency ${account.currency}" }
         require(book.accounts.none { it.id != a.id && it.name.equals(account.name, true) }) { "An account named ${account.name} already exists" }
-        if (a.id == 0L) return dao.insert(account)
+        if (a.id == 0L) return@withLock dao.insert(account)
         val old = requireNotNull(book.account(a.id)) { "No account with id ${a.id}" }
         require(old.currency == a.currency || !dao.accountInUse(a.id)) { "${old.name} has transactions, so its currency can't change" }
         dao.update(account)
-        return a.id
+        a.id
     }
 
-    suspend fun save(c: Category): Long {
+    suspend fun save(c: Category): Long = writing.withLock {
         val book = currentBook()
         val parent = c.parentId?.let { requireNotNull(book.category(it)) { "No category with id $it" } }
         require(parent == null || parent.parentId == null) { "Categories have only two levels" }
@@ -62,10 +103,10 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         require(book.categories.none { it.id != c.id && it.parentId == c.parentId && it.income == category.income && it.name.equals(category.name, true) }) {
             "A category named ${category.name} already exists there"
         }
-        if (c.id == 0L) return dao.insert(category)
+        if (c.id == 0L) return@withLock dao.insert(category)
         requireNotNull(book.category(c.id)) { "No category with id ${c.id}" }
         dao.update(category)
-        return c.id
+        c.id
     }
 
     /** Keeps history only for currencies the user holds, so the table stays small and quick to load. */
@@ -83,12 +124,13 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
             require(to.id != account.id) { "A transfer needs two different accounts" }
             val toAmount = if (to.currency == account.currency) t.amount else t.toAmount
             require(toAmount != null && toAmount > 0) { "A transfer between currencies needs the amount received" }
-            return t.copy(toAmount = toAmount, categoryId = null, origAmount = null, origCurrency = null, note = t.note.trim())
+            return t.copy(toAmount = toAmount, categoryId = null, payeeId = null, origAmount = null, origCurrency = null, note = t.note.trim())
         }
         t.categoryId?.let {
             val c = requireNotNull(book.category(it)) { "No category with id $it" }
             require(c.income == (t.kind == Kind.INCOME)) { "${c.name} is an ${if (c.income) "income" else "expense"} category" }
         }
+        require(t.payeeId == null || book.payee(t.payeeId) != null) { "No payee with id ${t.payeeId}" }
         val foreign = t.origCurrency != null && t.origCurrency != account.currency
         require(!foreign || (Money.isValid(t.origCurrency) && (t.origAmount ?: 0) > 0)) { "Invalid original amount" }
         return t.copy(

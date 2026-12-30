@@ -88,14 +88,14 @@ fun EntryScreen(vm: MainViewModel, entry: Entry, book: Book) {
 
     fun pick(id: Long) {
         openCategory = null
-        entry.categoryId = id
+        entry.pickCategory(id)
         if (isNew) vm.save(entry, book) // Does nothing until there is an amount.
     }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             if (!isNew) IconButton(vm::closeEditor) { Icon(painterResource(R.drawable.ic_close), "Close") }
-            KindSelector(entry, Modifier.weight(1f))
+            KindSelector(entry, book, Modifier.weight(1f))
             if (!isNew) IconButton({ vm.delete(entry.original) }) { Icon(painterResource(R.drawable.ic_delete), "Delete") }
         }
         Amounts(entry, book)
@@ -111,11 +111,11 @@ fun EntryScreen(vm: MainViewModel, entry: Entry, book: Book) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun KindSelector(entry: Entry, modifier: Modifier) {
+private fun KindSelector(entry: Entry, book: Book, modifier: Modifier) {
     SingleChoiceSegmentedButtonRow(modifier) {
         Kind.entries.forEachIndexed { i, k ->
             SegmentedButton(
-                selected = entry.kind == k, onClick = { entry.changeKind(k) },
+                selected = entry.kind == k, onClick = { entry.changeKind(k, book) },
                 shape = SegmentedButtonDefaults.itemShape(i, Kind.entries.size), icon = {},
             ) { Text(k.name.lowercase().replaceFirstChar(Char::uppercase)) }
         }
@@ -159,11 +159,16 @@ private fun localized(s: String) = s.replace('.', DecimalFormatSymbols.getInstan
 @Composable
 private fun Details(entry: Entry, book: Book) {
     var editingNote by remember { mutableStateOf(false) }
+    var choosingPayee by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
-        if (entry.kind != Kind.TRANSFER) AccountChip(entry, book)
+        if (entry.kind != Kind.TRANSFER) {
+            AssistChip({ choosingPayee = true }, { Text(entry.payee.ifEmpty { "Payee" }, maxLines = 1, overflow = TextOverflow.Ellipsis) })
+            AccountChip(entry, book)
+        }
         DateChip(entry)
         AssistChip({ editingNote = true }, { Text(entry.note.ifEmpty { "Add note" }, maxLines = 1, overflow = TextOverflow.Ellipsis) })
     }
+    if (choosingPayee) PayeePicker(book, entry.payee, entry.kind, { choosingPayee = false }) { entry.changePayee(it, book); choosingPayee = false }
     if (editingNote) NoteDialog(entry.note, onDismiss = { editingNote = false }) { entry.note = it; editingNote = false }
 }
 

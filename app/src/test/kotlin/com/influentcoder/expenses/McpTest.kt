@@ -61,7 +61,7 @@ class McpTest {
         assertEquals("2025-06-18", reply!!.getValue("result").jsonObject.s("protocolVersion"))
         assertEquals(202 to null, mcp.post("""{"jsonrpc":"2.0","method":"notifications/initialized"}"""))
         val list = mcp.post("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}""", mapOf("MCP-Protocol-Version" to "2025-06-18")).second!!.getValue("result").jsonObject
-        assertEquals(9, list.list("tools").size)
+        assertEquals(11, list.list("tools").size)
         assertNull(list["resultType"])
     }
 
@@ -143,6 +143,32 @@ class McpTest {
         mcp.fails("delete_transactions", """{"ids":[${last.s("id")},999]}""")
         assertEquals(1, mcp.ok("delete_transactions", """{"ids":[${last.s("id")}]}""").list("deleted").size)
         assertEquals("3", mcp.ok("list_transactions").s("total_matches"))
+    }
+
+    @Test fun `payees are shared, remembered and merged`() {
+        val saved = mcp.ok("add_transactions", """{"transactions":[{"amount":"5","payee":" Lidl ","category":"Groceries"},{"amount":"6","payee":"LIDL"},{"amount":"7","payee":"Lidl 1234","category":"Food"}]}""").list("saved")
+        assertEquals(listOf("Lidl", "Lidl", "Lidl 1234"), saved.map { it.s("payee") })
+        assertEquals("the usual category applies when none is given", "Food/Groceries", add("""{"amount":"8","payee":"lidl"}""").s("category"))
+        assertEquals("an empty category means none", JsonNull, add("""{"amount":"8","payee":"lidl","category":""}""")["category"])
+        assertEquals(listOf("Lidl", "Lidl 1234"), mcp.ok("list_payees", """{"text":"lid"}""").list("payees").map { it.s("name") })
+
+        assertEquals("5", mcp.ok("rename_payee", """{"payee":"Lidl 1234","name":"Lidl"}""").s("transactions"))
+        assertEquals("Aldi", mcp.ok("rename_payee", """{"payee":"lidl","name":"Aldi"}""").s("name"))
+        assertEquals("5", mcp.ok("list_transactions", """{"payee":"Aldi"}""").s("total_matches"))
+        assertEquals("5", mcp.ok("list_transactions", """{"text":"ald"}""").s("total_matches"))
+        assertEquals(listOf("Aldi" to "34.00"), mcp.ok("summarize", """{"from":"2000-01-01","group_by":"payee"}""").list("groups").map { it.s("name") to it.s("total") })
+        assertTrue("list_payees" in mcp.fails("list_transactions", """{"payee":"Lidl"}"""))
+
+        val id = saved[0].s("id")
+        fun update(fields: String) = mcp.ok("update_transactions", """{"transactions":[{"id":$id,$fields}]}""").list("saved").single()
+        assertEquals("other changes keep the payee", "Aldi", update(""""note":"x"""").s("payee"))
+        assertEquals(JsonNull, update(""""payee":""""")["payee"])
+        assertEquals("1", mcp.ok("list_transactions", """{"payee":"none"}""").s("total_matches"))
+    }
+
+    @Test fun `a failed batch leaves no payee behind`() {
+        mcp.fails("add_transactions", """{"transactions":[{"amount":"5","payee":"Ghost"},{"amount":"-1"}]}""")
+        assertEquals(0, mcp.ok("list_payees").list("payees").size)
     }
 
     @Test fun `query reads but cannot write`() {

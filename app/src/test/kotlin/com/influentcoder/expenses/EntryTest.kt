@@ -3,8 +3,11 @@ package com.influentcoder.expenses
 import com.influentcoder.expenses.data.Account
 import com.influentcoder.expenses.data.AccountBalance
 import com.influentcoder.expenses.data.Book
+import com.influentcoder.expenses.data.Category
 import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.Money
+import com.influentcoder.expenses.data.Payee
+import com.influentcoder.expenses.data.PayeeInfo
 import com.influentcoder.expenses.data.Rate
 import com.influentcoder.expenses.data.Rates
 import com.influentcoder.expenses.ui.Entry
@@ -44,7 +47,7 @@ class EntryTest {
     }
 
     @Test fun `without a rate the second amount must be typed`() {
-        val e = Entry(lastAccount = 1).apply { changeKind(Kind.TRANSFER); changeToAccount(3) }.type("10")
+        val e = Entry(lastAccount = 1).apply { changeKind(Kind.TRANSFER, book); changeToAccount(3) }.type("10")
         assertNull(e.toTxn(book))
         e.editingSecond = true
         assertEquals(38000L, e.type("380").toTxn(book)!!.toAmount)
@@ -55,6 +58,28 @@ class EntryTest {
         assertEquals(800L, book.convert(1600, "JPY", "EUR", jan.plusDays(10)))
         assertEquals("before the first known rate", 1000L, book.convert(1600, "JPY", "EUR", jan.minusYears(1)))
         assertNull(book.convert(100, "THB", "EUR", jan))
+    }
+
+    @Test fun `a payee brings its usual category but never overrides a choice`() {
+        val food = Category(1, name = "Food", emoji = "")
+        val fun_ = Category(2, name = "Fun", emoji = "")
+        val gone = Category(3, name = "Gone", emoji = "", archived = true)
+        fun payee(id: Long, name: String, category: Long?) = PayeeInfo(Payee(id, name), 1, category, null)
+        val book = Book("EUR", book.balances, listOf(food, fun_, gone), payees = listOf(payee(1, "Lidl", 1), payee(2, "Cinema", 2), payee(3, "Old", 3)))
+        val e = Entry(lastAccount = 1)
+        e.changePayee("lidl", book)
+        assertEquals(1L, e.categoryId)
+        e.changePayee("Cinema", book)
+        assertEquals("a guess follows the payee", 2L, e.categoryId)
+        e.changePayee("Somewhere new", book)
+        assertNull(e.categoryId)
+        e.changePayee("Old", book)
+        assertNull("archived", e.categoryId)
+        e.pickCategory(2)
+        e.changePayee("Lidl", book)
+        assertEquals("a choice stays", 2L, e.categoryId)
+        e.changeKind(Kind.INCOME, book)
+        assertNull("only ever used for expenses", e.categoryId)
     }
 
     @Test fun `money conversion is exact`() {

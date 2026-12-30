@@ -132,9 +132,11 @@ private fun TxnRow(t: Txn, book: Book, onClick: () -> Unit) {
     val category = book.category(t.categoryId)
     val to = book.account(t.toAccountId)
     val colors = MaterialTheme.colorScheme
-    val title = t.note.ifEmpty { to?.let { "To ${it.name}" } ?: category?.name ?: "Uncategorised" }
+    val payee = book.payee(t.payeeId)?.name
+    val title = payee ?: t.note.ifEmpty { to?.let { "To ${it.name}" } ?: category?.name ?: "Uncategorised" }
     val detail = listOfNotNull(
-        category?.name?.takeIf { t.note.isNotEmpty() },
+        category?.name?.takeIf { it != title },
+        t.note.takeIf { payee != null && it.isNotEmpty() },
         if (to != null) "${account.name} → ${to.name}" else account.name,
         "added by AI".takeIf { t.viaAi },
     ).joinToString(" · ")

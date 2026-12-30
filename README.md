@@ -5,6 +5,7 @@ Everything stays on the phone, and an AI assistant on the same phone can work wi
 
 - Accounts in any currency, with transfers between them and totals in a home currency
 - Purchases in a foreign currency, converted at the day's rate or at the amount you were actually charged
+- Payees that remember their usual category
 - Categories with one level of sub-categories, all editable
 - Monthly breakdown by category
 - "Add expense" Quick Settings tile
@@ -25,6 +26,7 @@ Any other MCP client that speaks Streamable HTTP works too, with the same URL an
 | `get_overview` | Accounts, balances, categories, this month's totals |
 | `list_transactions`, `summarize` | Search and total up |
 | `add_transactions`, `update_transactions`, `delete_transactions` | One or many, all or nothing |
+| `list_payees`, `rename_payee` | Look up, rename and merge |
 | `save_account`, `save_category` | Create, rename, archive |
 | `query` | Read-only SQL for anything else |
 

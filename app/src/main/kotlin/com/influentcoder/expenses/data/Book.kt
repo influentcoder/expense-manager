@@ -8,11 +8,15 @@ class Book(
     val balances: List<AccountBalance> = emptyList(),
     val categories: List<Category> = emptyList(),
     rates: List<Rate> = emptyList(),
+    /** Most used first. */
+    val payees: List<PayeeInfo> = emptyList(),
 ) {
     val accounts: List<Account> = balances.map { it.account }
     val activeAccounts: List<Account> = accounts.filter { !it.archived }
     private val accountById = accounts.associateBy { it.id }
     private val categoryById = categories.associateBy { it.id }
+    private val payeeById = payees.associateBy { it.payee.id }
+    private val payeeByName = payees.associateBy { it.payee.name.lowercase() }
     private val children = categories.filter { !it.archived }.groupBy { it.parentId }
     private val ratesByCurrency = rates.sortedBy { it.day }.groupBy { it.currency }
 
@@ -20,6 +24,18 @@ class Book(
 
     fun account(id: Long?): Account? = accountById[id]
     fun category(id: Long?): Category? = categoryById[id]
+    fun payee(id: Long?): Payee? = payeeById[id]?.payee
+    fun payee(name: String): PayeeInfo? = payeeByName[name.trim().lowercase()]
+
+    /** The category last used with this payee, if it is still in use. */
+    fun usualCategory(payee: String, kind: Kind): Long? = payee(payee)?.let {
+        when (kind) {
+            Kind.EXPENSE -> it.expenseCategoryId
+            Kind.INCOME -> it.incomeCategoryId
+            Kind.TRANSFER -> null
+        }
+    }?.takeIf { category(it)?.archived == false }
+
     fun topLevel(income: Boolean): List<Category> = children[null].orEmpty().filter { it.income == income }
     fun subs(id: Long): List<Category> = children[id].orEmpty()
     fun topOf(id: Long?): Category? = category(id)?.let { category(it.parentId) ?: it }

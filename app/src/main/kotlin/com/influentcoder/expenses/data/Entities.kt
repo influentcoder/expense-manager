@@ -38,14 +38,25 @@ data class Category(
     @ColumnInfo(defaultValue = "0") val archived: Boolean = false,
 )
 
+/** Whoever is on the other side: a shop, a landlord, an employer. */
+@Entity(tableName = "payee", indices = [Index("name", unique = true)])
+data class Payee(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    @ColumnInfo(collate = ColumnInfo.NOCASE) val name: String,
+)
+
+/** The category ids are the ones last used with this payee. */
+data class PayeeInfo(@Embedded val payee: Payee, val uses: Int, val expenseCategoryId: Long?, val incomeCategoryId: Long?)
+
 @Entity(
     tableName = "txn",
     foreignKeys = [
         ForeignKey(Account::class, ["id"], ["accountId"]),
         ForeignKey(Account::class, ["id"], ["toAccountId"]),
         ForeignKey(Category::class, ["id"], ["categoryId"]),
+        ForeignKey(Payee::class, ["id"], ["payeeId"]),
     ],
-    indices = [Index("date"), Index("accountId"), Index("toAccountId"), Index("categoryId")],
+    indices = [Index("date"), Index("accountId"), Index("toAccountId"), Index("categoryId"), Index("payeeId")],
 )
 data class Txn(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -55,6 +66,7 @@ data class Txn(
     /** Always positive, in minor units of the account's currency. */
     val amount: Long,
     val categoryId: Long? = null,
+    val payeeId: Long? = null,
     /** Transfers only: destination, and the amount that arrives there in its currency. */
     val toAccountId: Long? = null,
     val toAmount: Long? = null,

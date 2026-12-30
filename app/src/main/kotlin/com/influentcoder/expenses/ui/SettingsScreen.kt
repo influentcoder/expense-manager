@@ -50,12 +50,15 @@ import com.influentcoder.expenses.mcp.McpService
 @Composable
 fun SettingsScreen(vm: MainViewModel, book: Book) {
     var categories by remember { mutableStateOf(false) }
+    var payees by remember { mutableStateOf(false) }
     if (categories) return CategoriesScreen(vm, book) { categories = false }
+    if (payees) return PayeesScreen(vm, book) { payees = false }
 
     var choosingHome by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
         Heading("General")
         Item("Categories", { categories = true }) { Text("Add, rename or archive") }
+        Item("Payees", { payees = true }) { Text("Rename, merge or delete") }
         Item("Home currency", { choosingHome = true }) { Text("Totals are shown in ${book.home}") }
         Item(
             "Exchange rates",
@@ -122,16 +125,19 @@ private fun copySecret(context: Context, text: String) {
 }
 
 @Composable
+fun TitleBar(title: String, onBack: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onBack) { Icon(painterResource(R.drawable.ic_back), "Back") }
+        Text(title, style = MaterialTheme.typography.titleLarge)
+    }
+}
+
+@Composable
 private fun CategoriesScreen(vm: MainViewModel, book: Book, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
     var editing by remember { mutableStateOf<Category?>(null) }
     LazyColumn(Modifier.fillMaxSize()) {
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onBack) { Icon(painterResource(R.drawable.ic_back), "Back") }
-                Text("Categories", style = MaterialTheme.typography.titleLarge)
-            }
-        }
+        item { TitleBar("Categories", onBack) }
         listOf("Expenses" to false, "Income" to true).forEach { (title, income) ->
             item { Heading(title) }
             book.topLevel(income).forEach { top ->
