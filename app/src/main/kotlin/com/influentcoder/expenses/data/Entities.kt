@@ -77,6 +77,35 @@ data class Txn(
     /** True when created by an AI tool. */
     @ColumnInfo(defaultValue = "0") val viaAi: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
+) {
+    /** What this adds to the balance of an account, in its currency; null if it isn't involved. */
+    fun effectOn(account: Long): Long? = when {
+        accountId == account -> if (kind == Kind.INCOME) amount else -amount
+        toAccountId == account -> toAmount
+        else -> null
+    }
+}
+
+/**
+ * A row of a bank statement, as printed, and the transaction it became. It keeps a statement from being imported twice,
+ * and teaches the app which payee is behind the bank's wording. A transfer has one in each account.
+ */
+@Entity(
+    tableName = "bank_line",
+    foreignKeys = [
+        ForeignKey(Account::class, ["id"], ["accountId"]),
+        ForeignKey(Txn::class, ["id"], ["txnId"], onDelete = ForeignKey.CASCADE),
+    ],
+    indices = [Index("accountId", "txnId", unique = true), Index("txnId")],
+)
+data class BankLine(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val accountId: Long,
+    val txnId: Long,
+    val date: LocalDate,
+    /** Negative when money left the account. */
+    val amount: Long,
+    val text: String,
 )
 
 /** Units of [currency] per 1 EUR on [day]. History is kept so past totals don't drift. */

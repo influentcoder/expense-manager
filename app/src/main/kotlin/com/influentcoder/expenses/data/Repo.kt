@@ -39,7 +39,13 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
 
     /** Inserts or updates all or nothing, creating payees that don't exist yet. Returns the ids in order. */
     suspend fun save(drafts: List<Draft>): List<Long> = writing.withLock {
-        val book = currentBook()
+        val (txns, newPayees) = resolve(drafts, currentBook())
+        val ids = dao.save(txns, newPayees)
+        txns.mapIndexed { i, t -> if (t.id != 0L) t.id else ids[i] }
+    }
+
+    /** Checks the drafts and finds their payees, returning the names of those to create by position. */
+    private fun resolve(drafts: List<Draft>, book: Book): Pair<List<Txn>, List<String?>> {
         val newPayees = arrayOfNulls<String>(drafts.size)
         val txns = drafts.mapIndexed { i, d ->
             val name = d.payee?.let(::payeeName)?.takeIf { d.txn.kind != Kind.TRANSFER }
@@ -47,8 +53,44 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
             if (known == null && !name.isNullOrEmpty()) newPayees[i] = name
             validate(if (name == null) d.txn else d.txn.copy(payeeId = known?.payee?.id), book)
         }
-        val ids = dao.save(txns, newPayees.asList())
-        txns.mapIndexed { i, t -> if (t.id != 0L) t.id else ids[i] }
+        return txns to newPayees.asList()
+    }
+
+    /** Ids of the transactions that a bank statement confirmed. */
+    fun onStatement(from: LocalDate, to: LocalDate): Flow<List<Long>> = dao.onStatement(from, to)
+
+    /**
+     * Matches a statement with the ledger and, if [apply], saves the result. Rows that need a decision are left out;
+     * importing the statement again adds just what is missing.
+     */
+    suspend fun importStatement(accountId: Long, rows: List<StatementRow>, closing: LocalDate?, apply: Boolean): StatementResult = writing.withLock {
+        val book = currentBook()
+        val account = requireNotNull(book.account(accountId)) { "No account with id $accountId" }
+        require(rows.isNotEmpty()) { "The statement has no rows" }
+        rows.forEachIndexed { i, r ->
+            require(r.amount != 0L) { "rows[$i]: amount is zero. Nothing was saved." }
+            require(r.text.isNotBlank()) { "rows[$i]: text is empty. Nothing was saved." }
+            require(r.otherAccountId != accountId) { "rows[$i]: other_account is the statement's own account. Nothing was saved." }
+        }
+        val all = dao.between(LocalDate.of(1, 1, 1), LocalDate.of(9999, 12, 31)).first()
+        val lines = dao.bankLines(accountId)
+        val learned = dao.payeesOnStatements().associate { StatementMatcher.key(it.text) to it.payeeId }
+        val plans = StatementMatcher(book, account, all, lines, learned).plan(rows)
+
+        val changed = plans.indices.filter { plans[it].draft != null }
+        val (txns, newPayees) = resolve(changed.map { plans[it].draft!! }, book)
+        val newLines = changed.map { BankLine(accountId = accountId, txnId = 0, date = rows[it].date, amount = rows[it].amount, text = rows[it].text.trim()) }
+        val ids = if (apply && txns.isNotEmpty()) changed.zip(dao.save(txns, newPayees, newLines)).toMap() else emptyMap()
+
+        // The bank's dates count here, so that a purchase near the end of the period falls on the same side for both.
+        val end = closing ?: rows.maxOf { it.date }
+        val bankDates = lines.associate { it.txnId to it.date }
+        val replaced = txns.mapTo(HashSet()) { it.id }
+        val rest = all.filter { it.id !in replaced && it.effectOn(accountId) != null }
+        val balance = account.opening + newLines.filter { it.date <= end }.sumOf { it.amount } +
+            rest.filter { (bankDates[it.id] ?: it.date) <= end }.sumOf { it.effectOn(accountId)!! }
+        val period = rows.minOf { it.date }..end
+        StatementResult(plans, ids, balance, rest.filter { it.id !in bankDates && it.date in period })
     }
 
     suspend fun save(d: Draft): Long = save(listOf(d)).single()

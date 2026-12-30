@@ -12,6 +12,9 @@ import com.influentcoder.expenses.data.Money
 import com.influentcoder.expenses.data.Payee
 import com.influentcoder.expenses.data.PayeeInfo
 import com.influentcoder.expenses.data.Repo
+import com.influentcoder.expenses.data.RowPlan
+import com.influentcoder.expenses.data.RowStatus
+import com.influentcoder.expenses.data.StatementRow
 import com.influentcoder.expenses.data.Sum
 import com.influentcoder.expenses.data.Txn
 import java.io.File
@@ -49,7 +52,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
     val instructions = "The user's personal expense ledger, stored on this phone. Call get_overview first: it returns the " +
         "accounts, categories, home currency and today's date. Refer to accounts by name and categories as \"Food\" or " +
         "\"Food/Groceries\". Before using a payee that may be new, look for it with list_payees, so that each has a single " +
-        "spelling. Amounts are decimal strings, always positive; `type` gives the direction."
+        "spelling. Amounts are decimal strings, always positive; `type` gives the direction. For a bank statement, use import_statement rather than add_transactions."
 
     private val all = listOf(
         Tool(
@@ -118,6 +121,33 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             """{"type":"object","properties":{"sql":{"type":"string"}},"required":["sql"],"additionalProperties":false}""",
             readOnly = true,
         ) { query(it.need("sql")) },
+        Tool(
+            "import_statement",
+            "Import or reconcile a bank statement. The app compares the rows with what it has: they match an existing transaction, become a new one, " +
+                "are skipped as imported before, or need a decision. Without `apply` nothing is saved: show the user that preview, look up payees and " +
+                "categories for the new rows that lack them, settle what needs a decision, then send it again with `apply`. Always send every row of the " +
+                "statement in order, including those handled before, so that identical rows are told apart. Leave out pending and reverted ones. " +
+                "If the balance differs on an account's first statement, its opening balance is probably wrong: offer to correct it with save_account.",
+            """{"type":"object","properties":{
+                "account":{"type":"string","description":"Account name or id. A bank account holding several currencies is one account per currency here"},
+                "rows":{"type":"array","minItems":1,"items":{"type":"object","properties":{
+                    "date":{"type":"string","description":"Booking date, YYYY-MM-DD"},
+                    "amount":{"type":["string","number"],"description":"In the account's currency, with a sign: negative when money left the account"},
+                    "text":{"type":"string","description":"The other party exactly as printed, without the type of payment or reference numbers, e.g. \"CORNER SHOP LEEDS\". Use the same wording every time"},
+                    "original_amount":{"type":["string","number"],"description":"Positive amount in the currency of the purchase, if the statement gives one"},
+                    "original_currency":{"type":"string"},
+                    "payee":{"type":"string","description":"A clean name, such as \"Lidl\". Only needed when the preview shows none or a wrong one; the app remembers it for this text"},
+                    "category":{"type":"string","description":"Default: the one last used with the payee"},
+                    "other_account":{"type":"string","description":"The user's own account at the other end: top-ups, currency exchanges, cash withdrawals, credit card bills. Makes the row a transfer, which counts as neither spending nor income"},
+                    "other_amount":{"type":["string","number"],"description":"Positive amount in the other account's currency, if different"},
+                    "transaction":{"type":["string","integer"],"description":"To settle a decision: the id of the transaction this row is, or \"new\""}},
+                    "required":["date","amount","text"],"additionalProperties":false}},
+                "closing_balance":{"type":["string","number"],"description":"Balance at the end of the statement, to check that nothing is missing"},
+                "closing_date":{"type":"string","description":"Last day of the statement, YYYY-MM-DD; default the last row's"},
+                "apply":{"type":"boolean","default":false,"description":"Save. Only after the user agreed to the preview"}},
+                "required":["account","rows"],"additionalProperties":false}""",
+            readOnly = false,
+        ) { importStatement(it) },
         Tool(
             "list_payees",
             "Payees, most used first, with the category last used for each.",
@@ -378,6 +408,64 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         Cursor.FIELD_TYPE_FLOAT -> JsonPrimitive(getDouble(i))
         Cursor.FIELD_TYPE_BLOB -> JsonPrimitive("<blob>")
         else -> JsonPrimitive(getString(i))
+    }
+
+    private suspend fun importStatement(a: JsonObject): JsonObject {
+        val book = repo.currentBook()
+        val account = book.findAccount(a.need("account"))
+        val rows = a.items("rows").mapIndexed { i, r ->
+            try { r.toRow(account, book) } catch (e: IllegalArgumentException) { throw IllegalArgumentException("rows[$i]: ${e.message}. Nothing was saved.") }
+        }
+        val apply = a.bool("apply") ?: false
+        val result = repo.importStatement(account.id, rows, a.date("closing_date"), apply)
+        val after = repo.currentBook()
+        return buildJsonObject {
+            put("applied", apply)
+            RowStatus.entries.forEach { s -> put(s.name.lowercase(), result.rows.count { it.status == s }) }
+            put("app_balance", result.balance.dec(account.currency))
+            a.dec("closing_balance")?.let { put("bank_minus_app", (Money.toMinor(it, account.currency) - result.balance).dec(account.currency)) }
+            putJsonArray("rows") {
+                result.rows.forEachIndexed { i, p -> if (p.status != RowStatus.ALREADY_IMPORTED) add(p.json(i, result.ids[i], after)) }
+            }
+            put("in_app_but_not_on_statement", result.missing.json(after))
+        }
+    }
+
+    private fun JsonObject.toRow(account: Account, book: Book): StatementRow {
+        val amount = Money.toMinor(requireNotNull(dec("amount")) { "amount is required" }, account.currency)
+        val other = str("other_account")?.let(book::findAccount)
+        val currency = str("original_currency")?.uppercase()?.takeIf { it != account.currency }
+        require(currency == null || Money.isValid(currency)) { "Unknown currency $currency" }
+        val decision = str("transaction")
+        return StatementRow(
+            date = requireNotNull(date("date")) { "date is required" }, amount = amount, text = need("text"),
+            origAmount = currency?.let { c -> Money.toMinor(requireNotNull(dec("original_amount")) { "original_amount is required with original_currency" }, c) },
+            origCurrency = currency, payee = str("payee"),
+            categoryId = str("category")?.ifBlank { null }?.takeIf { other == null }?.let { book.findCategory(it, amount > 0).id },
+            otherAccountId = other?.id, otherAmount = other?.let { o -> dec("other_amount")?.let { Money.toMinor(it, o.currency) } },
+            txnId = decision?.takeIf { it != "new" }?.let { requireNotNull(it.toLongOrNull()) { "transaction must be an id or \"new\"" } },
+            isNew = decision == "new",
+        )
+    }
+
+    private fun RowPlan.json(index: Int, id: Long?, book: Book) = buildJsonObject {
+        put("row", index); put("status", status.name.lowercase()); put("text", row.text)
+        put("date", row.date.toString())
+        draft?.let { d ->
+            val t = d.txn
+            (id ?: t.id.takeIf { it != 0L })?.let { put("transaction", it) }
+            put("type", t.kind.name.lowercase())
+            put("amount", t.amount.dec(book.account(t.accountId)!!.currency))
+            if (t.kind == Kind.TRANSFER) {
+                put("from_account", book.account(t.accountId)!!.name); put("to_account", book.account(t.toAccountId)!!.name)
+                put("to_amount", t.toAmount!!.dec(book.account(t.toAccountId)!!.currency))
+            } else {
+                put("payee", d.payee); put("category", book.path(t.categoryId))
+            }
+            if (status == RowStatus.MATCHED && t.date != row.date) put("date_in_app", t.date.toString())
+            if (status == RowStatus.MATCHED && t.note.isNotEmpty()) put("note", t.note)
+        }
+        reason?.let { put("reason", it); put("candidates", candidates.json(book)) }
     }
 
     private suspend fun listPayees(a: JsonObject): JsonObject {

@@ -41,6 +41,7 @@ import com.influentcoder.expenses.data.Sum
 import com.influentcoder.expenses.data.Txn
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.flow.map
 
 private val monthFormat = DateTimeFormatter.ofPattern("MMMM yyyy")
 
@@ -53,6 +54,7 @@ fun ActivityScreen(vm: MainViewModel, book: Book) {
     var filter by remember(month) { mutableStateOf<Slice?>(null) }
     var expanded by remember { mutableStateOf(false) }
     val loaded by remember(month) { vm.repo.between(month.atDay(1), month.atEndOfMonth()) }.collectAsStateWithLifecycle(null)
+    val confirmed by remember(month) { vm.repo.onStatement(month.atDay(1), month.atEndOfMonth()).map { it.toSet() } }.collectAsStateWithLifecycle(emptySet())
     val txns = loaded ?: return Column { MonthHeader(month) { month = it } }
 
     val spent = remember(txns, book) { Sum.of(txns.filter { it.kind == Kind.EXPENSE }, book::homeAmount) }
@@ -93,7 +95,7 @@ fun ActivityScreen(vm: MainViewModel, book: Book) {
         }
         days.forEach { (day, list) ->
             item(key = day.toString(), contentType = "day") { SectionLabel(dayLabel(day), Modifier.padding(start = 20.dp, top = 12.dp)) }
-            items(list, key = { it.id }, contentType = { "txn" }) { t -> TxnRow(t, book) { vm.edit(t) } }
+            items(list, key = { it.id }, contentType = { "txn" }) { t -> TxnRow(t, book, t.id in confirmed) { vm.edit(t) } }
         }
     }
 }
@@ -127,7 +129,7 @@ private fun SliceRow(s: Slice, total: Long, currency: String, dimmed: Boolean, o
 }
 
 @Composable
-private fun TxnRow(t: Txn, book: Book, onClick: () -> Unit) {
+private fun TxnRow(t: Txn, book: Book, confirmed: Boolean, onClick: () -> Unit) {
     val account = book.account(t.accountId) ?: return
     val category = book.category(t.categoryId)
     val to = book.account(t.toAccountId)
@@ -138,7 +140,7 @@ private fun TxnRow(t: Txn, book: Book, onClick: () -> Unit) {
         category?.name?.takeIf { it != title },
         t.note.takeIf { payee != null && it.isNotEmpty() },
         if (to != null) "${account.name} → ${to.name}" else account.name,
-        "added by AI".takeIf { t.viaAi },
+        if (confirmed) "✓ bank" else "added by AI".takeIf { t.viaAi },
     ).joinToString(" · ")
     Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 20.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(category?.emoji ?: if (to != null) "🔁" else "❔", Modifier.width(36.dp), fontSize = 20.sp)

@@ -81,6 +81,25 @@ abstract class ExpenseDao {
         )
     }
 
+    @Query("SELECT * FROM bank_line WHERE accountId = :account")
+    abstract suspend fun bankLines(account: Long): List<BankLine>
+
+    @Query("SELECT l.text, t.payeeId FROM bank_line l JOIN txn t ON t.id = l.txnId WHERE t.payeeId IS NOT NULL ORDER BY l.date, l.id")
+    abstract suspend fun payeesOnStatements(): List<PayeeOnStatement>
+
+    @Query("SELECT DISTINCT l.txnId FROM bank_line l JOIN txn t ON t.id = l.txnId WHERE t.date BETWEEN :from AND :to")
+    abstract fun onStatement(from: LocalDate, to: LocalDate): Flow<List<Long>>
+
+    @Insert abstract suspend fun insert(lines: List<BankLine>)
+
+    /** Like [save], also recording the statement row behind each transaction. */
+    @Transaction
+    open suspend fun save(txns: List<Txn>, newPayees: List<String?>, lines: List<BankLine>): List<Long> {
+        val ids = save(txns, newPayees).zip(txns) { id, t -> if (t.id != 0L) t.id else id }
+        insert(lines.zip(ids) { l, id -> l.copy(txnId = id) })
+        return ids
+    }
+
     @Query("UPDATE txn SET payeeId = :to WHERE payeeId = :from")
     abstract suspend fun movePayee(from: Long, to: Long)
 
@@ -117,10 +136,12 @@ abstract class ExpenseDao {
     }
 }
 
+class PayeeOnStatement(val text: String, val payeeId: Long)
+
 @Database(
-    entities = [Account::class, Category::class, Payee::class, Txn::class, Rate::class],
-    version = 2,
-    autoMigrations = [AutoMigration(from = 1, to = 2)],
+    entities = [Account::class, Category::class, Payee::class, Txn::class, BankLine::class, Rate::class],
+    version = 3,
+    autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3)],
 )
 @ColumnTypeConverters(Converters::class)
 abstract class ExpenseDb : RoomDatabase() {

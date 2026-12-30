@@ -5,6 +5,7 @@ import com.influentcoder.expenses.data.Draft
 import com.influentcoder.expenses.data.ExpenseDb
 import com.influentcoder.expenses.data.Prefs
 import com.influentcoder.expenses.data.Repo
+import com.influentcoder.expenses.data.StatementRow
 import java.io.File
 import java.time.LocalDate
 import kotlinx.coroutines.CoroutineScope
@@ -59,5 +60,19 @@ class MigrationTest {
         assertEquals(listOf<Any?>("Kopi", true, 1L, null), listOf(old.note, old.viaAi, old.categoryId, old.payeeId))
         repo.save(Draft(old, "Ya Kun"))
         assertEquals("Ya Kun" to 1L, repo.currentBook().payees.single().let { it.payee.name to it.expenseCategoryId })
+    }
+
+    @Test fun `version 2 keeps its payees and gains statements`() = runBlocking {
+        create(
+            2,
+            "INSERT INTO account(id, name, currency, opening) VALUES (1, 'DBS', 'SGD', 10000)",
+            "INSERT INTO payee(id, name) VALUES (3, 'Ya Kun')",
+            "INSERT INTO txn(id, kind, date, accountId, amount, payeeId, note, createdAt) VALUES (7, 'EXPENSE', '2026-12-28', 1, 1250, 3, '', 5)",
+        )
+        val repo = Repo(ExpenseDb.open(context).dao(), Prefs(context), CoroutineScope(Dispatchers.Default))
+        val row = StatementRow(LocalDate.of(2026, 12, 29), -1250, "YA KUN KAYA")
+        val result = repo.importStatement(1, listOf(row), null, apply = true)
+        assertEquals(mapOf(0 to 7L) to 8750L, result.ids to result.balance)
+        assertEquals(1, repo.currentBook().payees.single().uses)
     }
 }

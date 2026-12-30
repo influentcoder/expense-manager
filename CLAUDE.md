@@ -4,6 +4,7 @@ Single-module Android app: Kotlin, Compose, Room 3, no DI framework or navigatio
 
 - `data/`: `Repo` is the only way to read or write the ledger, and holds the validation rules. The UI and the MCP
   tools both go through it, so put new rules there. `Book` is an immutable snapshot of accounts, categories and rates.
+- `data/Statement.kt`: decides what each row of a bank statement is. `BankLine` records imported rows; payees are learned from it.
 - `mcp/`: `HttpServer` (loopback HTTP) → `McpHandler` (protocol) → `Tools` (what the AI can do); `McpService` hosts them.
 - `ui/`: `Entry` is the state of the add/edit form.
 
@@ -13,7 +14,7 @@ Conventions:
 - Validation failures are `IllegalArgumentException` with a message fit for both the user and an AI client.
 - Changing an entity needs a version bump in `ExpenseDb` and a migration: there is real data on a phone.
 - Opening the app and saving must stay instant. Don't put work before the first frame or block saving on the network.
-
+- The repository is public: never commit real statements or anything taken from them, tests included.
 - A push to `main` publishes a release that installs on the phone, so only finished work belongs there.
 
 Commands:

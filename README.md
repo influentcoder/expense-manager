@@ -6,6 +6,7 @@ Everything stays on the phone, and an AI assistant on the same phone can work wi
 - Accounts in any currency, with transfers between them and totals in a home currency
 - Purchases in a foreign currency, converted at the day's rate or at the amount you were actually charged
 - Payees that remember their usual category
+- Bank statements matched with what you entered, through an AI assistant
 - Categories with one level of sub-categories, all editable
 - Monthly breakdown by category
 - "Add expense" Quick Settings tile
@@ -26,9 +27,16 @@ Any other MCP client that speaks Streamable HTTP works too, with the same URL an
 | `get_overview` | Accounts, balances, categories, this month's totals |
 | `list_transactions`, `summarize` | Search and total up |
 | `add_transactions`, `update_transactions`, `delete_transactions` | One or many, all or nothing |
+| `import_statement` | Preview, then import or reconcile a bank statement |
 | `list_payees`, `rename_payee` | Look up, rename and merge |
 | `save_account`, `save_category` | Create, rename, archive |
 | `query` | Read-only SQL for anything else |
+
+To import a statement, give the assistant the PDF or CSV ("import ~/storage/downloads/statement.pdf into DBS"). It reads
+the file; the app does the matching and shows a preview before anything is saved. Money moved between two of your own
+accounts becomes a transfer, which counts as neither spending nor income, even though it is on both statements.
+Importing the same statement again is harmless. In Termux, `termux-setup-storage` gives access to Downloads and
+`pkg install poppler` helps with PDFs.
 
 The server listens on 127.0.0.1 only and requires the token, so neither the network nor other apps can use it.
 While it is on, Android requires the app to show a notification. If the app and the terminal are in different
