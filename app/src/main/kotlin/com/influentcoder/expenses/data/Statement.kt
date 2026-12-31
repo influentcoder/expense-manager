@@ -28,80 +28,106 @@ class StatementRow(
     val cardId: Long? = null,
     /** Set when it was said who it was; otherwise it is the card's holder. */
     val person: Who? = null,
+    /** The bank's own id for the row, if the statement has one. */
+    val externalRef: String? = null,
+    /** Announced by the bank, but not booked yet. */
+    val pending: Boolean = false,
 ) {
     /** A person, null being the user. */
     class Who(val id: Long?)
 }
 
-enum class RowStatus { ALREADY_IMPORTED, MATCHED, NEW, NEEDS_DECISION }
+enum class RowStatus {
+    NEW,
 
-/** What importing a row does. [draft] is the transaction to save, if any; [candidates] are what a decision is about. */
+    /** Imported before; skipped. */
+    EXACT_DUPLICATE,
+
+    /** The account has the same amount within a few days. Skipped until someone decides. */
+    POSSIBLE_DUPLICATE,
+
+    /** A transaction that was entered by hand or is pending, which gets updated instead of adding another one. */
+    MATCHED,
+
+    /** Something else has to be decided first. */
+    NEEDS_DECISION,
+}
+
+/** What importing a row does. [draft] is the transaction to save, if any; [candidates] are those it may be, or for an exact duplicate, is. */
 class RowPlan(val row: StatementRow, val status: RowStatus, val draft: Draft? = null, val reason: String? = null, val candidates: List<Txn> = emptyList())
 
 /**
- * Works out what each row of a statement is. Statements carry no usable ids, identical rows on the same day are normal,
- * and a transfer shows up on two statements, so rows are compared by amount first, then by name and date.
+ * Works out what each row of a statement is. Few statements carry usable ids, identical rows on the same day are normal,
+ * and a transfer shows up on two statements, so without an id rows are compared by amount first, then by name and date.
  */
 class StatementMatcher(
     private val book: Book,
     private val account: Account,
     private val txns: List<Txn>,
     /** Rows of this account that were imported before. */
-    private val lines: List<BankLine>,
+    lines: List<BankLine>,
     /** Payees by [key] of the text they had on earlier statements. */
     private val learned: Map<String, Long>,
     /** How much of a transaction is linked to reimbursements or expenses, by id. It can't become less than that. */
     private val tied: Map<Long, Long>,
 ) {
+    /** Posted ones first: a row that could be either of two is rather the one that is done with. */
+    private val lines = lines.sortedBy { it.pending }
+    private val linesOf = lines.groupBy { it.txnId }
+    private val posted = lines.filter { !it.pending }.mapTo(HashSet()) { it.txnId }
+    private val byId = txns.associateBy { it.id }
     private val payeeByKey = book.payees.associate { key(it.payee.name) to it.payee }
-    private val linked = lines.mapTo(HashSet()) { it.txnId }
+
+    /** Transactions that a row of this statement turned out to be. */
+    private val claimed = HashSet<Long>()
 
     fun plan(rows: List<StatementRow>): List<RowPlan> {
         val plans = arrayOfNulls<RowPlan>(rows.size)
         val imported = lines.toMutableList()
         fun open() = rows.indices.filter { plans[it] == null }
-        fun takeLine(test: (BankLine) -> Boolean) = imported.find(test)?.also(imported::remove)
 
-        for (i in open()) {
+        for (i in open()) at(i) { plans[i] = byRef(rows[i]) }
+        imported.removeAll { it.txnId in claimed }
+        for (i in open()) at(i) {
             val r = rows[i]
-            if (takeLine { it.date == r.date && it.amount == r.amount && key(it.text) == key(r.text) } != null) plans[i] = RowPlan(r, RowStatus.ALREADY_IMPORTED)
+            val line = imported.find { it.date == r.date && it.amount == r.amount && key(it.text) == key(r.text) && !otherRef(r, it.externalRef, it.pending) } ?: return@at
+            imported.removeAll { it.txnId == line.txnId }
+            plans[i] = again(r, line)
         }
 
-        val free = txns.filterTo(ArrayList()) { it.id !in linked }
         for (i in open()) at(i) {
             val r = rows[i]
             if (r.isNew) plans[i] = create(r)
             if (r.txnId == null) return@at
-            require(txns.any { it.id == r.txnId }) { "No transaction with id ${r.txnId}" }
-            val t = requireNotNull(free.find { it.id == r.txnId }) { "Transaction ${r.txnId} already belongs to another row of this account's statements" }
+            val t = requireNotNull(byId[r.txnId]) { "No transaction with id ${r.txnId}" }
+            require(isFree(r, t)) { "Transaction ${r.txnId} already belongs to another row of this account's statements" }
             require(ownLeg(t)?.let { it.sign() == r.amount.sign() } ?: isOtherSide(r, t)) { "Transaction ${t.id} moves money in the other direction, or in another account" }
-            free.remove(t)
+            claimed += t.id
             plans[i] = RowPlan(r, RowStatus.MATCHED, merge(r, t))
         }
         for (i in open()) {
             val r = rows[i]
-            takeLine { it.date == r.date && it.amount == r.amount }?.let { line ->
-                plans[i] = RowPlan(r, RowStatus.NEEDS_DECISION, reason = "A row with this date and amount was already imported as \"${line.text}\"", candidates = txns.filter { it.id == line.txnId })
-            }
+            val line = imported.find { it.date == r.date && it.amount == r.amount && !isFree(r, byId.getValue(it.txnId)) && !otherRef(r, it.externalRef, it.pending) } ?: continue
+            imported.remove(line)
+            plans[i] = RowPlan(r, RowStatus.POSSIBLE_DUPLICATE, reason = "A row with this date and amount was already imported as \"${line.text}\"", candidates = listOf(byId.getValue(line.txnId)))
         }
 
         // The best pairs first, so that a transaction goes to the row it fits best.
-        open().flatMap { i -> free.mapNotNull { t -> fit(rows[i], t)?.takeIf { !it.conflict }?.let { Triple(i, t, it) } } }
+        open().flatMap { i -> txns.filter { isFree(rows[i], it) }.mapNotNull { t -> fit(rows[i], t)?.takeIf { !it.conflict }?.let { Triple(i, t, it) } } }
             .sortedWith(compareBy({ it.third.score }, { it.first }, { it.second.id }))
-            .forEach { (i, t, _) ->
-                if (plans[i] == null && free.remove(t)) at(i) {
-                    val r = rows[i]
-                    plans[i] = if (abs(r.amount) < (tied[t.id] ?: 0)) RowPlan(r, RowStatus.NEEDS_DECISION, reason = "The bank's amount is less than what is linked to this transaction as reimbursed", candidates = listOf(t))
-                    else RowPlan(r, RowStatus.MATCHED, merge(r, t))
-                }
-            }
+            .forEach { (i, t, _) -> if (plans[i] == null && t.id !in claimed) at(i) { plans[i] = match(rows[i], t) } }
 
         for (i in open()) at(i) {
             val r = rows[i]
+            val free = txns.filter { isFree(r, it) }
             val conflicts = free.filter { fit(r, it)?.conflict == true }
+            val same = conflicts.ifEmpty { txns.filter { sameAmount(r, it) } }
+            val changed = free.filter { mayHaveChanged(r, it) }
             val otherSides = if (r.otherAccountId == null && !r.reimbursement) free.filter { mayBeOtherSide(r, it) } else emptyList()
             plans[i] = when {
-                conflicts.isNotEmpty() -> RowPlan(r, RowStatus.NEEDS_DECISION, reason = "The amount matches, but the payee or the card is different", candidates = conflicts)
+                conflicts.isNotEmpty() -> RowPlan(r, RowStatus.POSSIBLE_DUPLICATE, reason = "The amount matches, but the payee or the card is different", candidates = same)
+                same.isNotEmpty() -> RowPlan(r, RowStatus.POSSIBLE_DUPLICATE, reason = "The account already has this amount within $NEAR days", candidates = same)
+                changed.isNotEmpty() -> RowPlan(r, RowStatus.NEEDS_DECISION, reason = "May be a pending transaction that was posted with another amount", candidates = changed)
                 otherSides.isNotEmpty() -> RowPlan(r, RowStatus.NEEDS_DECISION, reason = "May be a transfer: another account has the opposite amount", candidates = otherSides)
                 else -> create(r)
             }
@@ -109,12 +135,67 @@ class StatementMatcher(
         return plans.map { it!! }
     }
 
+    /** The bank's own id settles it, whatever else changed. */
+    private fun byRef(r: StatementRow): RowPlan? {
+        val ref = r.externalRef ?: return null
+        val line = lines.find { it.externalRef == ref }
+        if (line == null) {
+            val t = txns.find { it.refOn(account.id) == ref } ?: return null
+            if (!isFree(r, t)) return again(r, null, t)
+            require(ownLeg(t)?.sign() == r.amount.sign()) { "Transaction ${t.id} has the reference $ref, but moves money in the other direction" }
+            return match(r, t)
+        }
+        if (!line.pending && !r.pending && line.amount != r.amount) return RowPlan(
+            r, RowStatus.NEEDS_DECISION, reason = "The reference $ref was already imported with another amount; if this is something else, leave out external_ref",
+            candidates = listOf(byId.getValue(line.txnId)),
+        )
+        return again(r, line)
+    }
+
+    /** [r] was imported before; at most, what was pending is now posted. */
+    private fun again(r: StatementRow, line: BankLine?, t: Txn = byId.getValue(line!!.txnId)): RowPlan {
+        if (line?.pending == true && !r.pending && isFree(r, t)) return match(r, t)
+        claimed += t.id
+        return RowPlan(r, RowStatus.EXACT_DUPLICATE, candidates = listOf(t))
+    }
+
+    private fun match(r: StatementRow, t: Txn): RowPlan {
+        if (abs(r.amount) < (tied[t.id] ?: 0)) return RowPlan(r, RowStatus.NEEDS_DECISION, reason = "The bank's amount is less than what is linked to this transaction as reimbursed", candidates = listOf(t))
+        claimed += t.id
+        return RowPlan(r, RowStatus.MATCHED, merge(r, t))
+    }
+
+    /** Whether [t] can still turn out to be [r]. What is pending waits for its posted row. */
+    private fun isFree(r: StatementRow, t: Txn) = t.id !in claimed && if (r.pending) t.id !in linesOf else t.id !in posted
+
+    /** Two different ids are two different things, except that some banks give a new one when posting. */
+    private fun otherRef(r: StatementRow, ref: String?, pending: Boolean) = r.externalRef != null && ref != null && r.externalRef != ref && r.pending == pending
+
+    private fun daysApart(r: StatementRow, t: Txn): Int =
+        (linesOf[t.id].orEmpty().map { it.date } + t.date).minOf { abs(ChronoUnit.DAYS.between(it, r.date)) }.toInt()
+
+    private fun sameAmount(r: StatementRow, t: Txn) =
+        t.id !in claimed && ownLeg(t) == r.amount && daysApart(r, t) <= NEAR && !otherRef(r, t.refOn(account.id), t.pending)
+
+    /** Tips and fuel are often posted with another amount than was announced. */
+    private fun mayHaveChanged(r: StatementRow, t: Txn): Boolean {
+        val leg = ownLeg(t) ?: return false
+        return t.pending && !r.pending && leg.sign() == r.amount.sign() && abs(leg - r.amount) <= abs(r.amount) / 4 && isNamed(r, t) && daysApart(r, t) <= 10
+    }
+
+    private fun isNamed(r: StatementRow, t: Txn): Boolean {
+        val rowPayee = payeeOf(r)
+        val payee = book.payee(t.payeeId)?.name
+        val known = linesOf[t.id].orEmpty().joinToString(" ") { it.text }
+        return (rowPayee != null && rowPayee.equals(payee, true)) || words(r.text + " " + rowPayee.orEmpty()).any { it in words("${payee.orEmpty()} ${t.note} $known") }
+    }
+
     private class Fit(val conflict: Boolean, val score: Int)
 
     /** Null when [t] can't be what [r] shows. */
     private fun fit(r: StatementRow, t: Txn): Fit? {
         val transfer = t.kind == Kind.TRANSFER
-        if (r.otherAccountId != null && t.id in tied) return null
+        if (r.otherAccountId != null && t.id in tied || otherRef(r, t.refOn(account.id), t.pending)) return null
         val exact = when {
             r.otherAccountId != null && transfer && r.otherAccountId != t.accountId && r.otherAccountId != t.toAccountId -> return null
             isOtherSide(r, t) -> t.amount == (r.otherAmount ?: abs(r.amount).takeIf { currency(t.accountId) == account.currency } ?: return null)
@@ -134,12 +215,11 @@ class StatementMatcher(
         }
         val rowPayee = payeeOf(r)
         val payee = book.payee(t.payeeId)?.name
-        val named = (rowPayee != null && rowPayee.equals(payee, true)) ||
-            words(r.text + " " + rowPayee.orEmpty()).any { it in words(payee.orEmpty() + " " + t.note) }
+        val named = isNamed(r, t)
         val otherCard = r.cardId != null && t.cardId != null && r.cardId != t.cardId
         val conflict = otherCard || !named && payee != null && (rowPayee != null || r.otherAccountId != null)
-        val days = abs(ChronoUnit.DAYS.between(t.date, r.date)).toInt()
-        if (days > if (named || transfer || r.otherAccountId != null) 7 else 3) return null
+        val days = daysApart(r, t)
+        if (days > if (named && t.pending) 10 else if (named || transfer || r.otherAccountId != null) 7 else NEAR) return null
         return Fit(conflict, (if (named) 0 else 100) + (if (exact) 0 else 50) + (if (personOf(r) == t.personId || t.cardId != null) 0 else 10) + days)
     }
 
@@ -149,7 +229,7 @@ class StatementMatcher(
 
     private fun mayBeOtherSide(r: StatementRow, t: Txn): Boolean =
         t.accountId != account.id && t.kind == (if (r.amount < 0) Kind.INCOME else Kind.EXPENSE) && t.amount == abs(r.amount) &&
-            currency(t.accountId) == account.currency && abs(ChronoUnit.DAYS.between(t.date, r.date)) <= 3
+            currency(t.accountId) == account.currency && abs(ChronoUnit.DAYS.between(t.date, r.date)) <= NEAR
 
     private fun personOf(r: StatementRow): Long? = if (r.person != null) r.person.id else book.card(r.cardId)?.personId
 
@@ -157,7 +237,7 @@ class StatementMatcher(
 
     private fun create(r: StatementRow): RowPlan {
         val kind = if (r.amount < 0) Kind.EXPENSE else if (r.reimbursement) Kind.REIMBURSEMENT else Kind.INCOME
-        val base = Txn(kind = kind, date = r.date, accountId = account.id, amount = abs(r.amount), viaAi = true, cardId = r.cardId, personId = personOf(r))
+        val base = Txn(kind = kind, date = r.date, accountId = account.id, amount = abs(r.amount), viaAi = true, cardId = r.cardId, personId = personOf(r), pending = r.pending, externalRef = r.externalRef)
         if (r.otherAccountId != null) return RowPlan(r, RowStatus.NEW, Draft(transfer(r, base, null)))
         val payee = payeeOf(r)
         return RowPlan(r, RowStatus.NEW, fill(r, if (payee == null) base.copy(note = r.text.trim()) else base))
@@ -169,12 +249,16 @@ class StatementMatcher(
         val t = entered.copy(
             cardId = if (fromCard) r.cardId else entered.cardId,
             personId = entered.personId ?: if (fromCard || r.person != null) personOf(r) else null,
+            // A transfer may be posted by the other bank already.
+            pending = r.pending && (entered.pending || entered.kind != Kind.TRANSFER && entered.accountId == account.id),
+            externalRef = if (entered.accountId == account.id) r.externalRef ?: entered.externalRef else entered.externalRef,
+            toExternalRef = if (entered.toAccountId == account.id) r.externalRef ?: entered.toExternalRef else entered.toExternalRef,
         )
         val amount = abs(r.amount)
         if (t.kind != Kind.TRANSFER) return if (r.otherAccountId == null) fill(r, t.copy(amount = amount)) else Draft(transfer(r, t, t.amount.takeIf { isOtherSide(r, t) }))
         val sameCurrency = currency(t.accountId) == currency(t.toAccountId)
-        require(!sameCurrency || t.amount == amount) { "Transaction ${t.id} is a transfer of a different amount" }
-        return Draft(if (t.accountId == account.id) t.copy(amount = amount) else t.copy(toAmount = amount))
+        require(!sameCurrency || t.amount == amount || entered.pending) { "Transaction ${t.id} is a transfer of a different amount" }
+        return Draft(if (sameCurrency) t.copy(amount = amount, toAmount = amount) else if (t.accountId == account.id) t.copy(amount = amount) else t.copy(toAmount = amount))
     }
 
     private fun fill(r: StatementRow, t: Txn): Draft {
@@ -197,7 +281,11 @@ class StatementMatcher(
             ?: requireNotNull(book.convert(amount, account.currency, other.currency, r.date)) { "No ${account.currency}-${other.currency} exchange rate; give other_amount" }
         val transfer = if (r.amount < 0) t.copy(kind = Kind.TRANSFER, accountId = account.id, amount = amount, toAccountId = other.id, toAmount = otherAmount)
         else t.copy(kind = Kind.TRANSFER, accountId = other.id, amount = otherAmount, toAccountId = account.id, toAmount = amount)
-        return transfer.copy(cardId = transfer.cardId?.takeIf { book.card(it)?.accountId == transfer.accountId })
+        fun ref(id: Long) = if (id == account.id) r.externalRef ?: t.refOn(id) else t.refOn(id)
+        return transfer.copy(
+            cardId = transfer.cardId?.takeIf { book.card(it)?.accountId == transfer.accountId },
+            externalRef = ref(transfer.accountId), toExternalRef = ref(transfer.toAccountId!!),
+        )
     }
 
     private fun payeeOf(r: StatementRow): String? = if (r.otherAccountId != null) null else r.payee?.trim()?.ifEmpty { null }
@@ -211,6 +299,8 @@ class StatementMatcher(
     }
 
     companion object {
+        /** Days within which the same amount in the same account is suspicious. */
+        private const val NEAR = 3
         private val marks = Regex("\\p{M}+")
         private val separators = Regex("[^\\p{L}\\p{N}]+")
 
@@ -229,8 +319,14 @@ class StatementResult(
     val rows: List<RowPlan>,
     /** Ids of the saved transactions by position; empty for a preview. */
     val ids: Map<Int, Long>,
-    /** The account's balance on the closing date, once the rows are in. */
+    /** The account's balance on the closing date, once the rows are in. Like the bank's, it leaves out what is pending. */
     val balance: Long,
-    /** Transactions the app has in the statement's period that the statement doesn't. */
+    val pending: Long,
+    /** Transactions the app has in the statement's period that no statement does. Those still pending may have been cancelled. */
     val missing: List<Txn>,
+    /** To undo it with; null if nothing was saved. */
+    val batchId: Long?,
 )
+
+/** What undoing an import does. [edited] are transactions that were changed since: what the import created goes all the same, while edits to others stay. */
+class UndoPlan(val deleted: List<Txn>, val restored: List<Txn>, val edited: List<Long>)

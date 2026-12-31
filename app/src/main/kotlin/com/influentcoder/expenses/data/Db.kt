@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room3.AutoMigration
 import androidx.room3.Dao
 import androidx.room3.Database
+import androidx.room3.Embedded
 import androidx.room3.Insert
 import androidx.room3.OnConflictStrategy
 import androidx.room3.Query
@@ -121,24 +122,67 @@ abstract class ExpenseDao {
 
     /**
      * Saves transactions along with what comes with them, by position: the name of a payee to create, the expenses it
-     * reimburses (null leaves those as they are), and, if [lines] isn't empty, the statement row behind it.
+     * reimburses (null leaves those as they are), and, if [lines] isn't empty, the statement row behind it. The lines
+     * become part of [batch].
      */
     @Transaction
-    open suspend fun save(txns: List<Txn>, newPayees: List<String?>, offsets: List<List<Offset>?>, lines: List<BankLine>): List<Long> {
+    open suspend fun save(txns: List<Txn>, newPayees: List<String?>, offsets: List<List<Offset>?>, lines: List<BankLine> = emptyList(), batch: ImportBatch? = null): Saved {
         val created = HashMap<String, Long>()
-        val ids = upsert(
-            txns.zip(newPayees) { t, name ->
-                if (name == null) t else t.copy(payeeId = created.getOrPut(name.lowercase()) { insert(Payee(name = name)) })
-            },
-        ).zip(txns) { id, t -> if (t.id != 0L) t.id else id }
+        val complete = txns.zip(newPayees) { t, name ->
+            if (name == null) t else t.copy(payeeId = created.getOrPut(name.lowercase()) { insert(Payee(name = name)) })
+        }
+        val ids = upsert(complete).zip(txns) { id, t -> if (t.id != 0L) t.id else id }
         offsets.forEachIndexed { i, list ->
             if (list != null) {
                 deleteOffsets(ids[i])
                 insertOffsets(list.map { it.copy(reimbursementId = ids[i]) })
             }
         }
-        insert(lines.zip(ids) { l, id -> l.copy(txnId = id) })
-        return ids
+        val batchId = batch?.let { insert(it) }
+        insert(lines.mapIndexed { i, l -> l.copy(txnId = ids[i], batchId = batchId, newTxn = Snapshot.of(complete[i])) })
+        return Saved(ids, batchId)
+    }
+
+    @Insert abstract suspend fun insert(b: ImportBatch): Long
+
+    @Query("SELECT * FROM txn WHERE externalRef IN (:refs) OR toExternalRef IN (:refs)")
+    abstract suspend fun withRefs(refs: List<String>): List<Txn>
+
+    @Query(
+        """SELECT b.*, COUNT(*) AS total, SUM(CASE WHEN l.oldTxn IS NULL THEN 1 ELSE 0 END) AS created, MIN(l.date) AS firstDay, MAX(l.date) AS lastDay
+           FROM import_batch b JOIN bank_line l ON l.batchId = b.id GROUP BY b.id ORDER BY b.id DESC""",
+    )
+    abstract fun imports(): Flow<List<ImportInfo>>
+
+    @Query("SELECT id FROM import_batch")
+    abstract suspend fun batchIds(): List<Long>
+
+    @Query("SELECT txnId, MAX(batchId) AS batchId FROM bank_line WHERE batchId IS NOT NULL GROUP BY txnId")
+    abstract suspend fun batches(): List<BatchOfTxn>
+
+    @Query("SELECT * FROM bank_line WHERE batchId = :batch ORDER BY id")
+    abstract suspend fun linesOf(batch: Long): List<BankLine>
+
+    /** Rows of later imports that are about the same transactions. */
+    @Query("SELECT later.* FROM bank_line later JOIN bank_line l ON l.txnId = later.txnId WHERE l.batchId = :batch AND later.id > l.id AND later.batchId IS NOT l.batchId")
+    abstract suspend fun linesAfter(batch: Long): List<BankLine>
+
+    @Query("DELETE FROM txn WHERE id IN (SELECT txnId FROM bank_line WHERE batchId = :batch AND oldTxn IS NULL)")
+    abstract suspend fun deleteCreatedBy(batch: Long)
+
+    @Query("DELETE FROM import_batch WHERE id = :batch")
+    abstract suspend fun deleteBatch(batch: Long)
+
+    @Query("DELETE FROM payee WHERE id = :id AND NOT EXISTS (SELECT 1 FROM txn WHERE payeeId = :id)")
+    abstract suspend fun deletePayeeIfUnused(id: Long)
+
+    /** Removes a batch with its rows and the transactions it created, and saves [restored] over those it changed. */
+    @Transaction
+    open suspend fun undo(batch: Long, restored: List<Txn>, payees: Collection<Long>) {
+        deleteCreatedBy(batch)
+        deleteBatch(batch)
+        upsert(restored)
+        payees.forEach { deletePayeeIfUnused(it) }
     }
 
     @Query("SELECT * FROM reimbursement")
@@ -165,7 +209,7 @@ abstract class ExpenseDao {
     @Query("SELECT l.text, t.payeeId FROM bank_line l JOIN txn t ON t.id = l.txnId WHERE t.payeeId IS NOT NULL ORDER BY l.date, l.id")
     abstract suspend fun payeesOnStatements(): List<PayeeOnStatement>
 
-    @Query("SELECT DISTINCT l.txnId FROM bank_line l JOIN txn t ON t.id = l.txnId WHERE t.date BETWEEN :from AND :to")
+    @Query("SELECT DISTINCT l.txnId FROM bank_line l JOIN txn t ON t.id = l.txnId WHERE l.pending = 0 AND t.date BETWEEN :from AND :to")
     abstract fun onStatement(from: LocalDate, to: LocalDate): Flow<List<Long>>
 
     @Insert abstract suspend fun insert(lines: List<BankLine>)
@@ -209,7 +253,9 @@ abstract class ExpenseDao {
     @Transaction
     open suspend fun restore(d: Deleted) {
         upsert(d.txns)
-        insert(d.lines)
+        // An import that was undone in the meantime is gone for good.
+        val batches = batchIds().toSet()
+        insert(d.lines.map { if (it.batchId in batches) it else it.copy(batchId = null) })
         insertOffsets(d.offsets)
     }
 
@@ -227,12 +273,19 @@ abstract class ExpenseDao {
 /** Deleted transactions and what went with them, to be able to undo it. */
 class Deleted(val txns: List<Txn>, val lines: List<BankLine>, val offsets: List<Offset>)
 
+class Saved(val ids: List<Long>, val batchId: Long?)
+
+/** An import, with how many rows it saved, how many of those became new transactions, and the days they cover. */
+class ImportInfo(@Embedded val batch: ImportBatch, val total: Int, val created: Int, val firstDay: LocalDate, val lastDay: LocalDate)
+
+class BatchOfTxn(val txnId: Long, val batchId: Long)
+
 class PayeeOnStatement(val text: String, val payeeId: Long)
 
 @Database(
-    entities = [Account::class, Category::class, Payee::class, Person::class, Card::class, Txn::class, BankLine::class, Offset::class, Rate::class],
-    version = 5,
-    autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3), AutoMigration(from = 3, to = 4), AutoMigration(from = 4, to = 5)],
+    entities = [Account::class, Category::class, Payee::class, Person::class, Card::class, Txn::class, ImportBatch::class, BankLine::class, Offset::class, Rate::class],
+    version = 6,
+    autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3), AutoMigration(from = 3, to = 4), AutoMigration(from = 4, to = 5), AutoMigration(from = 5, to = 6)],
 )
 @ColumnTypeConverters(Converters::class)
 abstract class ExpenseDb : RoomDatabase() {

@@ -83,7 +83,8 @@ data class Card(
         ForeignKey(Person::class, ["id"], ["personId"]),
         ForeignKey(Card::class, ["id"], ["cardId"]),
     ],
-    indices = [Index("date"), Index("accountId"), Index("toAccountId"), Index("categoryId"), Index("payeeId"), Index("personId"), Index("cardId")],
+    indices = [Index("date"), Index("accountId"), Index("toAccountId"), Index("categoryId"), Index("payeeId"), Index("personId"), Index("cardId"),
+        Index("accountId", "externalRef", unique = true), Index("toAccountId", "toExternalRef", unique = true)],
 )
 data class Txn(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -110,7 +111,15 @@ data class Txn(
     val personId: Long? = null,
     /** A card of the account [accountId]. */
     val cardId: Long? = null,
+    /** The bank has announced it, but not booked it yet; the amount may still change. */
+    @ColumnInfo(defaultValue = "0") val pending: Boolean = false,
+    /** The bank's own id for it in [accountId], if known; unique in that account. */
+    val externalRef: String? = null,
+    /** Transfers only: the same in [toAccountId], as each bank has its own. */
+    val toExternalRef: String? = null,
 ) {
+    fun refOn(account: Long): String? = if (accountId == account) externalRef else if (toAccountId == account) toExternalRef else null
+
     /** What this adds to the balance of an account, in its currency; null if it isn't involved. */
     fun effectOn(account: Long): Long? = when {
         accountId == account -> when (kind) {
@@ -141,17 +150,27 @@ data class Offset(
     val amount: Long,
 )
 
+/** One run of importing a statement, which can be undone as a whole. */
+@Entity(tableName = "import_batch", foreignKeys = [ForeignKey(Account::class, ["id"], ["accountId"])], indices = [Index("accountId")])
+data class ImportBatch(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val accountId: Long,
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
 /**
  * A row of a bank statement, as printed, and the transaction it became. It keeps a statement from being imported twice,
- * and teaches the app which payee is behind the bank's wording. A transfer has one in each account.
+ * and teaches the app which payee is behind the bank's wording. A transfer has one in each account, and what was pending
+ * at first has one for that and one for when it was posted.
  */
 @Entity(
     tableName = "bank_line",
     foreignKeys = [
         ForeignKey(Account::class, ["id"], ["accountId"]),
         ForeignKey(Txn::class, ["id"], ["txnId"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(ImportBatch::class, ["id"], ["batchId"], onDelete = ForeignKey.CASCADE),
     ],
-    indices = [Index("accountId", "txnId", unique = true), Index("txnId")],
+    indices = [Index("accountId"), Index("txnId"), Index("batchId")],
 )
 data class BankLine(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -161,6 +180,13 @@ data class BankLine(
     /** Negative when money left the account. */
     val amount: Long,
     val text: String,
+    val externalRef: String? = null,
+    @ColumnInfo(defaultValue = "0") val pending: Boolean = false,
+    /** Null for what was imported before batches existed. */
+    val batchId: Long? = null,
+    /** [Snapshot]s of the transaction before and after the import; [oldTxn] is null if the import created it. */
+    val oldTxn: String? = null,
+    val newTxn: String? = null,
 )
 
 /** Units of [currency] per 1 EUR on [day]. History is kept so past totals don't drift. */

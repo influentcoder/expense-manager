@@ -5,6 +5,8 @@ Single-module Android app: Kotlin, Compose, Room 3, no DI framework or navigatio
 - `data/`: `Repo` is the only way to read or write the ledger, and holds the validation rules. The UI and the MCP
   tools both go through it, so put new rules there. `Book` is an immutable snapshot of accounts, categories and rates.
 - `data/Statement.kt`: decides what each row of a bank statement is. `BankLine` records imported rows; payees are learned from it.
+  A transaction holds the bank's id for it (`externalRef`, unique per account, one for each side of a transfer); a line holds the `ImportBatch`
+  and the `Snapshot`s that undo it. A new `Txn` field that an import can change must be added to `Snapshot`.
 - `data/Reimbursements.kt`: the only definition of spending (gross, reimbursed, net). `Offset` links money back to expenses; it counts
   on the expense's date.
 - `Person` and `Card`: a null `personId` is the user ("Me"). A card only points to an account and has no balance; `Txn` keeps its own person,

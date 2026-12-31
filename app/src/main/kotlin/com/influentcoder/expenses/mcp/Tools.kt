@@ -27,7 +27,9 @@ import com.influentcoder.expenses.data.outstanding
 import com.influentcoder.expenses.data.spending
 import java.io.File
 import java.math.BigDecimal
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 import java.util.Timer
 import kotlin.concurrent.schedule
 import kotlinx.coroutines.flow.first
@@ -63,7 +65,8 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         "\"Food/Groceries\". Before using a payee that may be new, look for it with list_payees, so that each has a single " +
         "spelling. Amounts are decimal strings, always positive; `type` gives the direction. Money that comes back for something spent (a refund, a " +
         "friend's or employer's share) is a reimbursement, not income. Transactions belong to a person, \"Me\" being the user, and " +
-        "possibly to a card; several cards can share one account. For a bank statement, use import_statement rather than add_transactions."
+        "possibly to a card; several cards can share one account. For a bank statement, use import_statement rather than add_transactions: it " +
+        "can be repeated without adding anything twice, and undone."
 
     private val all = listOf(
         Tool(
@@ -74,7 +77,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         ) { overview() },
         Tool(
             "list_transactions",
-            "Find transactions, newest first. All filters are optional and combine with AND.",
+            "Find transactions, newest first. All filters are optional and combine with AND. They are posted unless their status says pending.",
             """{"type":"object","properties":{
                 "from":{"type":"string","description":"First date, YYYY-MM-DD"},
                 "to":{"type":"string","description":"Last date, YYYY-MM-DD"},
@@ -86,16 +89,19 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                 "card":{"type":"string","description":"Card label, last four digits or id"},
                 "awaiting_reimbursement":{"type":"boolean","description":"true finds expenses still to be paid back, and adds up what is outstanding"},
                 "text":{"type":"string","description":"Text contained in the payee's name or the note"},
+                "status":{"type":"string","enum":["pending","posted"]},
+                "import_batch":{"type":"integer","description":"Only what this import saved"},
                 "limit":{"type":"integer","minimum":1,"maximum":500,"default":50},
                 "offset":{"type":"integer","minimum":0,"default":0}},"additionalProperties":false}""",
             readOnly = true,
         ) { list(it) },
         Tool(
             "add_transactions",
-            "Record one or more transactions; if any is invalid, none are saved. When importing a statement, first check " +
-                "list_transactions for the same period to avoid duplicates.",
+            "Record one or more transactions; if any is invalid, none are saved. Returns their ids in order and the new balances. " +
+                "For a bank statement, use import_statement.",
             """{"type":"object","properties":{"transactions":{"type":"array","minItems":1,"maxItems":500,"items":{"type":"object",
-                "properties":{$TXN_FIELDS},"required":["amount"],"additionalProperties":false}}},
+                "properties":{$TXN_FIELDS},"required":["amount"],"additionalProperties":false}},
+                "details":{"type":"boolean","default":false,"description":"Also return every saved transaction in full"}},
                 "required":["transactions"],"additionalProperties":false}""",
             readOnly = false,
         ) { add(it) },
@@ -103,7 +109,8 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             "update_transactions",
             "Change existing transactions; omitted fields keep their value. All or nothing. Good for bulk recategorising.",
             """{"type":"object","properties":{"transactions":{"type":"array","minItems":1,"maxItems":500,"items":{"type":"object",
-                "properties":{"id":{"type":"integer"},$TXN_FIELDS},"required":["id"],"additionalProperties":false}}},
+                "properties":{"id":{"type":"integer"},$TXN_FIELDS},"required":["id"],"additionalProperties":false}},
+                "details":{"type":"boolean","default":false,"description":"Also return every saved transaction in full"}},
                 "required":["transactions"],"additionalProperties":false}""",
             readOnly = false, destructive = true,
         ) { update(it) },
@@ -136,7 +143,8 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             "Run one read-only SQLite SELECT for questions the other tools can't answer. Tables: " +
                 "account(id, name, currency, opening, archived); category(id, parentId, name, emoji, income, archived); " +
                 "payee(id, name); person(id, name); card(id, accountId, personId, label, last4, archived); txn(id, kind 'EXPENSE'|'INCOME'|'TRANSFER'|'REIMBURSEMENT', date 'YYYY-MM-DD', accountId, amount, categoryId, payeeId, toAccountId, toAmount, " +
-                "origAmount, origCurrency, note, viaAi, createdAt, awaiting, personId, cardId; a personId of NULL is the user); reimbursement(reimbursementId, expenseId, received in the currency " +
+                "origAmount, origCurrency, note, viaAi, createdAt, awaiting, personId, cardId, pending, externalRef, toExternalRef; a personId of NULL is the user); " +
+                "import_batch(id, accountId, createdAt in milliseconds); bank_line(id, accountId, txnId, date, amount with a sign, text, externalRef, pending, batchId): rows of statements as printed; reimbursement(reimbursementId, expenseId, received in the currency " +
                 "of the reimbursement's account, amount in that of the expense's account); rate(currency, day, perEur). Amounts are positive integers in minor " +
                 "units (cents) of the account's currency, so don't add up different currencies. Returns at most 500 rows.",
             """{"type":"object","properties":{"sql":{"type":"string"}},"required":["sql"],"additionalProperties":false}""",
@@ -144,10 +152,13 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         ) { query(it.need("sql")) },
         Tool(
             "import_statement",
-            "Import or reconcile a bank statement. The app compares the rows with what it has: they match an existing transaction, become a new one, " +
-                "are skipped as imported before, or need a decision. Without `apply` nothing is saved: show the user that preview, look up payees and " +
-                "categories for the new rows that lack them, settle what needs a decision, then send it again with `apply`. Always send every row of the " +
-                "statement in order, including those handled before, so that identical rows are told apart. Leave out pending and reverted ones. " +
+            "Import or reconcile a bank statement. Without `apply` this is a dry run: nothing is saved, and every row comes back as `new`; " +
+                "`exact_duplicate`: imported before, skipped; `matched`: entered by hand or pending until now, and updated instead of added again; " +
+                "`possible_duplicate`: the account has the same amount within 3 days; or `needs_decision`. The last two are not saved until settled with " +
+                "`transaction`. Show the user the dry run, look up payees and categories for the new rows that lack them, settle what is open, then send " +
+                "it again with `apply`, which returns counts, new ids, problems and balances, and an import_batch for undo_import. Importing the same rows " +
+                "again adds nothing. Always send every row of the statement in order, including those handled before, so that identical rows are told " +
+                "apart. Leave out reverted ones. " +
                 "If the balance differs on an account's first statement, its opening balance is probably wrong: offer to correct it with save_account.",
             """{"type":"object","properties":{
                 "account":{"type":"string","description":"Account name or id. A bank account holding several currencies is one account per currency here"},
@@ -155,6 +166,8 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                     "date":{"type":"string","description":"Booking date, YYYY-MM-DD"},
                     "amount":{"type":["string","number"],"description":"In the account's currency, with a sign: negative when money left the account"},
                     "text":{"type":"string","description":"The other party exactly as printed, without the type of payment or reference numbers, e.g. \"CORNER SHOP LEEDS\". Use the same wording every time"},
+                    "external_ref":{"type":"string","description":"The bank's own unique id for this row, if the statement has one, such as a transaction id or reference. Not a number that repeats, like a mandate, customer or card number"},
+                    "status":{"type":"string","enum":["pending","posted"],"default":"posted","description":"pending if the bank hasn't booked it yet. The posted row later updates it, even with another amount or reference"},
                     "card":{"type":"string","description":"The card used, by label or last four digits, if the statement tells; it also gives the person"},
                     "person":{"type":"string","description":"Only if it wasn't the card's holder"},
                     "original_amount":{"type":["string","number"],"description":"Positive amount in the currency of the purchase, if the statement gives one"},
@@ -166,12 +179,28 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                     "other_amount":{"type":["string","number"],"description":"Positive amount in the other account's currency, if different"},
                     "transaction":{"type":["string","integer"],"description":"To settle a decision: the id of the transaction this row is, or \"new\""}},
                     "required":["date","amount","text"],"additionalProperties":false}},
-                "closing_balance":{"type":["string","number"],"description":"Balance at the end of the statement, to check that nothing is missing"},
+                "closing_balance":{"type":["string","number"],"description":"Booked balance at the end of the statement, without what is pending, to check that nothing is missing"},
                 "closing_date":{"type":"string","description":"Last day of the statement, YYYY-MM-DD; default the last row's"},
-                "apply":{"type":"boolean","default":false,"description":"Save. Only after the user agreed to the preview"}},
+                "apply":{"type":"boolean","default":false,"description":"Save. Only after the user agreed to the dry run"},
+                "details":{"type":"boolean","default":false,"description":"With apply: also return every row, like the dry run"}},
                 "required":["account","rows"],"additionalProperties":false}""",
             readOnly = false,
         ) { importStatement(it) },
+        Tool(
+            "list_imports",
+            "Imports of statements that can be undone, the latest first.",
+            """{"type":"object","additionalProperties":false}""",
+            readOnly = true,
+        ) { listImports() },
+        Tool(
+            "undo_import",
+            "Take back a whole import: deletes the transactions it created and puts those it updated back as they were, keeping later edits to them. " +
+                "Without `apply` nothing changes: show the user what would happen first. Later edits to transactions that get deleted are lost.",
+            """{"type":"object","properties":{"import_batch":{"type":"integer"},
+                "apply":{"type":"boolean","default":false,"description":"Do it. Only after the user agreed"}},
+                "required":["import_batch"],"additionalProperties":false}""",
+            readOnly = false, destructive = true,
+        ) { undoImport(it) },
         Tool(
             "list_payees",
             "Payees, most used first, with the category last used for each.",
@@ -297,10 +326,14 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         val text = a.str("text")
         val awaiting = a.bool("awaiting_reimbursement")
         val whose = a.whose(book)
-        val offsets = repo.offsets().first()
+        val pending = a.str("status")?.let(::pending)
+        val links = links(book)
+        val batch = a.long("import_batch")
+        val offsets = links.offsets
         val found = repo.between(a.date("from") ?: LocalDate.of(1, 1, 1), a.date("to") ?: LocalDate.of(9999, 12, 31)).first().filter { t ->
             (account == null || t.accountId == account || t.toAccountId == account) &&
                 (kind == null || t.kind == kind) && whose(t) &&
+                (pending == null || t.pending == pending) && (batch == null || links.imports[t.id] == batch) &&
                 (awaiting == null || (t.awaiting && offsets.outstanding(t) > 0) == awaiting) &&
                 (!uncategorised || (t.categoryId == null && t.kind != Kind.TRANSFER)) &&
                 (category == null || t.categoryId == category || book.category(t.categoryId)?.parentId == category) &&
@@ -314,7 +347,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             put("total_matches", found.size)
             if (offset + page.size < found.size) put("next_offset", offset + page.size)
             if (awaiting == true) put("total_outstanding", "${book.outstanding(found, offsets).total.dec(book.home)} ${book.home}")
-            put("transactions", page.json(book, links(book)))
+            put("transactions", page.json(book, links))
         }
     }
 
@@ -343,11 +376,10 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         val saved = repo.txns(ids).associateBy { it.id }
         val after = repo.currentBook()
         return buildJsonObject {
-            put("saved", ids.mapNotNull(saved::get).json(after, links(after)))
-            val touched = saved.values.flatMap { listOfNotNull(it.accountId, it.toAccountId) }.toSet()
-            put("balances", buildJsonObject {
-                after.balances.filter { it.account.id in touched }.forEach { put(it.account.name, "${it.balance.dec(it.account.currency)} ${it.account.currency}") }
-            })
+            put("saved", ids.size)
+            put("ids", ids.json())
+            put("balances", after.balancesOf(saved.values))
+            if (a.bool("details") == true) put("transactions", ids.mapNotNull(saved::get).json(after, links(after)))
         }
     }
 
@@ -400,7 +432,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         val cardId = if ("card" in this) card?.id else base.cardId?.takeIf { book.card(it)?.accountId == account.id }
         val personId = if ("person" in this) str("person")?.ifBlank { null }?.let { book.findPerson(it)?.id }
         else if (card != null && card.id != base.cardId) card.personId else base.personId
-        val t = base.copy(cardId = cardId, personId = personId, awaiting = awaiting ?: base.awaiting, kind = kind, date = date, accountId = account.id, categoryId = categoryId, note = str("note") ?: base.note)
+        val t = base.copy(pending = str("status")?.let(::pending) ?: base.pending, externalRef = if ("external_ref" in this) str("external_ref") else base.externalRef, cardId = cardId, personId = personId, awaiting = awaiting ?: base.awaiting, kind = kind, date = date, accountId = account.id, categoryId = categoryId, note = str("note") ?: base.note)
 
         if (kind == Kind.TRANSFER) {
             require(str("currency")?.uppercase().let { it == null || it == account.currency }) { "A transfer's amount is in the source account's currency; use to_amount for the other side" }
@@ -525,14 +557,65 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         val links = links(after)
         return buildJsonObject {
             put("applied", apply)
+            result.batchId?.let { put("import_batch", it) }
             RowStatus.entries.forEach { s -> put(s.name.lowercase(), result.rows.count { it.status == s }) }
             put("app_balance", result.balance.dec(account.currency))
             a.dec("closing_balance")?.let { put("bank_minus_app", (Money.toMinor(it, account.currency) - result.balance).dec(account.currency)) }
-            putJsonArray("rows") {
-                result.rows.forEachIndexed { i, p -> if (p.status != RowStatus.ALREADY_IMPORTED) add(p.json(i, result.ids[i], after, links)) }
+            if (result.pending != 0L) put("pending_not_in_balance", result.pending.dec(account.currency))
+            val details = !apply || a.bool("details") == true
+            val open = setOf(RowStatus.POSSIBLE_DUPLICATE, RowStatus.NEEDS_DECISION)
+            if (apply) {
+                put("new_ids", result.rows.indices.filter { result.rows[it].status == RowStatus.NEW }.mapNotNull(result.ids::get).json())
+                putJsonArray("problems") { result.rows.forEachIndexed { i, p -> if (p.status in open) add(p.json(i, null, after, links)) } }
+                put("balances", after.balancesOf(repo.txns(result.ids.values.take(900)) + result.rows.mapNotNull { it.draft?.txn }))
             }
-            put("in_app_but_not_on_statement", result.missing.json(after, links))
+            if (details) putJsonArray("rows") { result.rows.forEachIndexed { i, p -> add(p.json(i, result.ids[i], after, links)) } }
+            put("in_app_but_not_on_statement", if (details) result.missing.json(after, links) else result.missing.map { it.id }.json())
         }
+    }
+
+    private suspend fun listImports(): JsonObject {
+        val book = repo.currentBook()
+        val imports = repo.imports().first()
+        return buildJsonObject {
+            putJsonArray("imports") {
+                imports.forEach { i ->
+                    addJsonObject {
+                        put("import_batch", i.batch.id); put("account", book.account(i.batch.accountId)!!.name)
+                        put("imported_at", Instant.ofEpochMilli(i.batch.createdAt).atZone(ZoneId.systemDefault()).toLocalDateTime().withNano(0).toString())
+                        put("from", i.firstDay.toString()); put("to", i.lastDay.toString())
+                        put("new", i.created); put("matched", i.total - i.created)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun undoImport(a: JsonObject): JsonObject {
+        val batch = requireNotNull(a.long("import_batch")) { "import_batch is required" }
+        val apply = a.bool("apply") ?: false
+        val plan = if (apply) repo.undoImport(batch) else repo.undoPlan(batch)
+        val after = repo.currentBook()
+        return buildJsonObject {
+            put("applied", apply); put("import_batch", batch)
+            put("deleted", plan.deleted.size); put("restored", plan.restored.size)
+            put("deleted_ids", plan.deleted.map { it.id }.json()); put("restored_ids", plan.restored.map { it.id }.json())
+            if (plan.edited.isNotEmpty()) put("edited_since_ids", plan.edited.json())
+            if (apply) put("balances", after.balancesOf(plan.deleted + plan.restored))
+        }
+    }
+
+    private fun List<Long>.json() = buildJsonArray { this@json.forEach { add(it) } }
+
+    private fun Book.balancesOf(txns: Collection<Txn>): JsonObject {
+        val touched = txns.flatMap { listOfNotNull(it.accountId, it.toAccountId) }.toSet()
+        return buildJsonObject { balances.filter { it.account.id in touched }.forEach { put(it.account.name, "${it.balance.dec(it.account.currency)} ${it.account.currency}") } }
+    }
+
+    private fun pending(status: String): Boolean = when (status.lowercase()) {
+        "pending" -> true
+        "posted" -> false
+        else -> throw IllegalArgumentException("Unknown status $status; use pending or posted")
     }
 
     private fun JsonObject.toRow(account: Account, book: Book): StatementRow {
@@ -554,12 +637,15 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             otherAccountId = other?.id, otherAmount = other?.let { o -> dec("other_amount")?.let { Money.toMinor(it, o.currency) } },
             txnId = decision?.takeIf { it != "new" }?.let { requireNotNull(it.toLongOrNull()) { "transaction must be an id or \"new\"" } },
             isNew = decision == "new", cardId = card?.id, person = str("person")?.let { StatementRow.Who(book.findPerson(it)?.id) },
+            externalRef = str("external_ref")?.trim()?.ifEmpty { null }, pending = str("status")?.let(::pending) ?: false,
         )
     }
 
     private fun RowPlan.json(index: Int, id: Long?, book: Book, links: Links) = buildJsonObject {
         put("row", index); put("status", status.name.lowercase()); put("text", row.text)
         put("date", row.date.toString())
+        if (row.pending) put("pending", true)
+        if (status == RowStatus.EXACT_DUPLICATE) candidates.firstOrNull()?.let { put("transaction", it.id) }
         draft?.let { d ->
             val t = d.txn
             (id ?: t.id.takeIf { it != 0L })?.let { put("transaction", it) }
@@ -673,13 +759,13 @@ class Tools(private val repo: Repo, private val dbFile: File) {
     private fun Book.outstanding(expenses: List<Txn>, offsets: List<Offset>): Sum =
         Sum.of(expenses) { t -> account(t.accountId)?.let { convert(offsets.outstanding(t), it.currency, home, t.date) } }
 
-    /** Links between reimbursements and expenses, with the currency of each linked expense's account. */
-    private class Links(val offsets: List<Offset>, val currencies: Map<Long, String>)
+    /** Links between reimbursements and expenses, with the currency of each linked expense's account, and the import behind each transaction. */
+    private class Links(val offsets: List<Offset>, val currencies: Map<Long, String>, val imports: Map<Long, Long>)
 
     private suspend fun links(book: Book): Links {
         val offsets = repo.offsets().first()
         val expenses = offsets.map { it.expenseId }.distinct().chunked(500).flatMap { repo.txns(it) }
-        return Links(offsets, expenses.associate { it.id to book.account(it.accountId)!!.currency })
+        return Links(offsets, expenses.associate { it.id to book.account(it.accountId)!!.currency }, repo.importOf())
     }
 
     private fun List<Txn>.json(book: Book, links: Links) = buildJsonArray {
@@ -701,6 +787,10 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                 if (book.people.isNotEmpty()) put("person", book.personName(t.personId))
                 book.card(t.cardId)?.let { put("card", it.label) }
                 if (t.note.isNotEmpty()) put("note", t.note)
+                if (t.pending) put("status", "pending")
+                t.externalRef?.let { put("external_ref", it) }
+                t.toExternalRef?.let { put("to_external_ref", it) }
+                links.imports[t.id]?.let { put("import_batch", it) }
                 byExpense[t.id]?.let { list ->
                     put("reimbursed", list.sumOf { it.amount }.dec(currency)); put("reimbursed_by", buildJsonArray { list.forEach { add(it.reimbursementId) } })
                 }
@@ -731,6 +821,8 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             "to_account":{"type":"string","description":"Transfers only: destination account"},
             "to_amount":{"type":["string","number"],"description":"Transfers between currencies: amount received; default converted automatically"},
             "note":{"type":"string","description":"Anything worth adding, such as what was bought"},
+            "external_ref":{"type":"string","description":"The bank's own id for it, unique in the account; a statement with the same one then matches this transaction. Empty for none"},
+            "status":{"type":"string","enum":["pending","posted"],"description":"Default posted"},
             "awaiting_reimbursement":{"type":"boolean","description":"Expenses only: someone will pay this back. What isn't paid back stays outstanding until this is set to false"},
             "reimburses":{"type":"array","description":"Reimbursements only: the expenses this money is for. Replaces the current list; [] unlinks all. Whatever isn't linked reduces the reimbursement's own category in the month received","items":{"type":"object","properties":{
                 "expense":{"type":"integer","description":"Transaction id"},

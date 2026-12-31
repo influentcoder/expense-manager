@@ -7,6 +7,7 @@ import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.Offset
 import com.influentcoder.expenses.data.Prefs
 import com.influentcoder.expenses.data.Repo
+import com.influentcoder.expenses.data.RowStatus
 import com.influentcoder.expenses.data.StatementRow
 import java.io.File
 import java.time.LocalDate
@@ -115,5 +116,25 @@ class MigrationTest {
         assertEquals(9000L, repo.currentBook().balances.single().balance)
         repo.assignNames(repo.namesInNotes().first().map { it to it.name })
         assertEquals("and so does the conversion", listOf(7L) to 1, repo.onStatement(day, day).first() to repo.offsets().first().size)
+    }
+
+    @Test fun `version 5 keeps its imports, which are then posted and can't be undone`() = runBlocking {
+        create(
+            5,
+            "INSERT INTO account(id, name, currency, opening) VALUES (1, 'DBS', 'SGD', 10000)",
+            "INSERT INTO person(id, name) VALUES (2, 'Anna')",
+            "INSERT INTO card(id, accountId, personId, label, last4) VALUES (4, 1, 2, 'Visa', '1234')",
+            "INSERT INTO txn(id, kind, date, accountId, amount, note, createdAt, personId, cardId) VALUES (7, 'EXPENSE', '2026-12-28', 1, 1250, 'Kopi', 5, 2, 4), (8, 'REIMBURSEMENT', '2026-12-29', 1, 250, '', 6, 2, NULL)",
+            "INSERT INTO bank_line(accountId, txnId, date, amount, text) VALUES (1, 7, '2026-12-28', -1250, 'KIOSK')",
+            "INSERT INTO reimbursement(reimbursementId, expenseId, received, amount) VALUES (8, 7, 250, 250)",
+        )
+        val repo = Repo(ExpenseDb.open(context).dao(), Prefs(context), CoroutineScope(Dispatchers.Default))
+        val day = LocalDate.of(2026, 12, 28)
+        val t = repo.between(day, day).first().single()
+        assertEquals(listOf<Any?>(2L, 4L, false, null), listOf(t.personId, t.cardId, t.pending, t.externalRef))
+        assertEquals(1 to listOf(7L), repo.offsets().first().size to repo.onStatement(day, day).first())
+        val row = StatementRow(day, -1250, "KIOSK", externalRef = "R1")
+        assertEquals(RowStatus.EXACT_DUPLICATE, repo.importStatement(1, listOf(row), null, apply = true).rows.single().status)
+        assertEquals(emptyList<Any>() to 9000L, repo.imports().first() to repo.currentBook().balances.single().balance)
     }
 }

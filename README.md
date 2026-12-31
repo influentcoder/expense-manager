@@ -29,7 +29,8 @@ Any other MCP client that speaks Streamable HTTP works too, with the same URL an
 | `get_overview` | Accounts, balances, categories, this month's totals |
 | `list_transactions`, `summarize` | Search and total up |
 | `add_transactions`, `update_transactions`, `delete_transactions` | One or many, all or nothing |
-| `import_statement` | Preview, then import or reconcile a bank statement |
+| `import_statement` | Dry run, then import or reconcile a bank statement; repeating it adds nothing |
+| `list_imports`, `undo_import` | See past imports and take one back as a whole |
 | `list_payees`, `rename_payee` | Look up, rename and merge |
 | `save_account`, `save_category`, `save_person`, `save_card` | Create, rename, archive |
 | `query` | Read-only SQL for anything else |
@@ -37,7 +38,7 @@ Any other MCP client that speaks Streamable HTTP works too, with the same URL an
 To import a statement, give the assistant the PDF or CSV ("import ~/storage/downloads/statement.pdf into DBS"). It reads
 the file; the app does the matching and shows a preview before anything is saved. Money moved between two of your own
 accounts becomes a transfer, which counts as neither spending nor income, even though it is on both statements.
-Importing the same statement again is harmless. In Termux, `termux-setup-storage` gives access to Downloads and
+Importing the same statement again adds nothing, and a whole import can be undone in Settings → Statement imports. In Termux, `termux-setup-storage` gives access to Downloads and
 `pkg install poppler` helps with PDFs.
 
 The server listens on 127.0.0.1 only and requires the token, so neither the network nor other apps can use it.

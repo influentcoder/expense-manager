@@ -50,6 +50,7 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
         private set
     var editingSecond by mutableStateOf(false)
 
+    var pending by mutableStateOf(original?.pending ?: false)
     var awaiting by mutableStateOf(original?.awaiting ?: false)
 
     /** An expense this money is for. Without an [amount], in the expense's currency, it covers as much as it can. */
@@ -222,7 +223,7 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
         val entered = minor(book).takeIf { it > 0 } ?: return null
         val converted = if (secondCurrency(book) != null) secondMinor(book)?.takeIf { it > 0 } ?: return null else null
         val base = original ?: Txn(kind = kind, date = LocalDate.now(), accountId = 0, amount = 0)
-        val t = base.copy(kind = kind, date = date ?: LocalDate.now(), accountId = account.id, note = note, awaiting = awaiting && kind == Kind.EXPENSE, personId = personId, cardId = cardId?.takeIf { book.card(it)?.accountId == account.id })
+        val t = base.copy(kind = kind, date = date ?: LocalDate.now(), accountId = account.id, note = note, pending = pending, awaiting = awaiting && kind == Kind.EXPENSE, personId = personId, cardId = cardId?.takeIf { book.card(it)?.accountId == account.id })
         if (kind == Kind.TRANSFER) {
             val to = book.account(toAccountId)?.takeIf { it.id != account.id } ?: return null
             return t.copy(amount = entered, toAccountId = to.id, toAmount = converted ?: entered, categoryId = null)

@@ -49,7 +49,7 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
     /** Inserts or updates all or nothing, creating payees that don't exist yet. Returns the ids in order. */
     suspend fun save(drafts: List<Draft>): List<Long> = writing.withLock {
         val c = prepare(drafts, currentBook())
-        dao.save(c.txns, c.newPayees, c.offsets, emptyList())
+        dao.save(c.txns, c.newPayees, c.offsets).ids
     }
 
     private class Changes(val txns: List<Txn>, val newPayees: List<String?>, val offsets: List<List<Offset>?>)
@@ -57,6 +57,7 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
     /** Checks the drafts, together with what they are linked to. */
     private suspend fun prepare(drafts: List<Draft>, book: Book): Changes {
         val (txns, newPayees) = resolve(drafts, book)
+        checkRefs(txns, book)
         val given = drafts.map { it.offsets }
         val stored = dao.offsets().first()
         if (stored.isEmpty() && given.all { it.isNullOrEmpty() }) return Changes(txns, newPayees, given)
@@ -78,6 +79,18 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
             if (t.kind == Kind.REIMBURSEMENT && t.categoryId == null) t.copy(categoryId = given[i]?.firstOrNull()?.let { new[it.expenseId]?.categoryId }) else t
         }
         return Changes(categorised, newPayees, given)
+    }
+
+    private suspend fun checkRefs(txns: List<Txn>, book: Book) {
+        fun refs(t: Txn) = listOfNotNull(t.externalRef?.let { t.accountId to it }, t.toExternalRef?.let { t.toAccountId to it })
+        val new = txns.flatMap(::refs)
+        if (new.isEmpty()) return
+        fun fail(ref: Pair<Long?, String>, where: String): Nothing = throw IllegalArgumentException("The reference ${ref.second} is already used in ${book.account(ref.first)?.name}$where")
+        new.groupingBy { it }.eachCount().entries.find { it.value > 1 }?.let { fail(it.key, " by another of these transactions") }
+        val changed = txns.mapTo(HashSet()) { it.id }
+        val used = new.toSet()
+        new.map { it.second }.distinct().chunked(400).flatMap { dao.withRefs(it) }.filter { it.id !in changed }
+            .forEach { t -> refs(t).find { it in used }?.let { fail(it, " by transaction ${t.id}") } }
     }
 
     private suspend fun find(ids: List<Long>): Map<Long, Txn> = ids.filter { it > 0 }.distinct().chunked(500).flatMap { dao.txns(it) }.associateBy { it.id }
@@ -137,6 +150,7 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         rows.forEachIndexed { i, r ->
             require(r.amount != 0L) { "rows[$i]: amount is zero. Nothing was saved." }
             require(r.text.isNotBlank()) { "rows[$i]: text is empty. Nothing was saved." }
+            require(r.externalRef == null || rows.indexOfFirst { it.externalRef == r.externalRef } == i) { "rows[$i]: external_ref ${r.externalRef} is on more than one row, so it isn't unique; leave it out. Nothing was saved." }
             require(r.otherAccountId != accountId) { "rows[$i]: other_account is the statement's own account. Nothing was saved." }
         }
         val all = dao.between(LocalDate.of(1, 1, 1), LocalDate.of(9999, 12, 31)).first()
@@ -149,18 +163,59 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         val changed = plans.indices.filter { plans[it].draft != null }
         val changes = prepare(changed.map { plans[it].draft!! }, book)
         val txns = changes.txns
-        val newLines = changed.map { BankLine(accountId = accountId, txnId = 0, date = rows[it].date, amount = rows[it].amount, text = rows[it].text.trim()) }
-        val ids = if (apply && txns.isNotEmpty()) changed.zip(dao.save(txns, changes.newPayees, changes.offsets, newLines)).toMap() else emptyMap()
+        val before = all.associateBy { it.id }
+        val newLines = changed.mapIndexed { n, i ->
+            val r = rows[i]
+            BankLine(accountId = accountId, txnId = 0, date = r.date, amount = r.amount, text = r.text.trim(), externalRef = r.externalRef, pending = r.pending, oldTxn = before[txns[n].id]?.let(Snapshot::of))
+        }
+        val saved = if (apply && txns.isNotEmpty()) dao.save(txns, changes.newPayees, changes.offsets, newLines, ImportBatch(accountId = accountId)) else null
 
         // The bank's dates count here, so that a purchase near the end of the period falls on the same side for both.
         val end = closing ?: rows.maxOf { it.date }
-        val bankDates = lines.associate { it.txnId to it.date }
+        val bankDates = lines.filter { !it.pending }.associate { it.txnId to it.date }
+        val onStatement = plans.filter { it.status == RowStatus.EXACT_DUPLICATE }.flatMapTo(HashSet()) { p -> p.candidates.map { it.id } }
         val replaced = txns.mapTo(HashSet()) { it.id }
         val rest = all.filter { it.id !in replaced && it.effectOn(accountId) != null }
-        val balance = account.opening + newLines.filter { it.date <= end }.sumOf { it.amount } +
-            rest.filter { (bankDates[it.id] ?: it.date) <= end }.sumOf { it.effectOn(accountId)!! }
+        val balance = account.opening + newLines.filter { !it.pending && it.date <= end }.sumOf { it.amount } +
+            rest.filter { !it.pending && (bankDates[it.id] ?: it.date) <= end }.sumOf { it.effectOn(accountId)!! }
+        val pending = newLines.filter { it.pending }.sumOf { it.amount } + rest.filter { it.pending }.sumOf { it.effectOn(accountId)!! }
         val period = rows.minOf { it.date }..end
-        StatementResult(plans, ids, balance, rest.filter { it.id !in bankDates && it.date in period })
+        StatementResult(
+            plans, saved?.let { changed.zip(it.ids).toMap() } ?: emptyMap(), balance, pending,
+            rest.filter { it.id !in bankDates && it.id !in onStatement && it.date in period }, saved?.batchId,
+        )
+    }
+
+    /** Imports that can be undone, the latest first. */
+    fun imports(): Flow<List<ImportInfo>> = dao.imports()
+
+    /** The latest import behind each imported transaction. */
+    suspend fun importOf(): Map<Long, Long> = dao.batches().associate { it.txnId to it.batchId }
+
+    /** Shows what [undoImport] would do. */
+    suspend fun undoPlan(batch: Long): UndoPlan {
+        val lines = dao.linesOf(batch)
+        require(lines.isNotEmpty()) { "No import with id $batch" }
+        dao.linesAfter(batch).firstOrNull()?.let { later ->
+            throw IllegalArgumentException("Import ${later.batchId} of ${currentBook().account(later.accountId)?.name} updated some of the same transactions, so undo that one first")
+        }
+        val now = find(lines.map { it.txnId })
+        val (created, matched) = lines.partition { it.oldTxn == null }
+        val linked = dao.offsets().first().flatMapTo(HashSet()) { listOf(it.reimbursementId, it.expenseId) }
+        return UndoPlan(
+            created.map { now.getValue(it.txnId) },
+            matched.map { Snapshot.revert(now.getValue(it.txnId), it.oldTxn!!, it.newTxn!!) },
+            lines.filter { Snapshot.differs(now.getValue(it.txnId), it.newTxn!!) || (it.oldTxn == null && it.txnId in linked) }.map { it.txnId },
+        )
+    }
+
+    /** Takes back a whole import: deletes what it created, and puts what it updated back as it was. */
+    suspend fun undoImport(batch: Long): UndoPlan = writing.withLock {
+        val plan = undoPlan(batch)
+        val restored = prepare(plan.restored.map { Draft(it) }, currentBook()).txns
+        val payees = (plan.deleted + find(restored.map { it.id }).values).mapNotNullTo(HashSet()) { it.payeeId }
+        dao.undo(batch, restored, payees)
+        plan
     }
 
     suspend fun save(d: Draft): Long = save(listOf(d)).single()
@@ -172,6 +227,7 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
     suspend fun restore(d: Deleted): Unit = writing.withLock {
         val book = currentBook()
         val back = d.txns.map { validate(it, book) }
+        checkRefs(back, book)
         val known = find(d.offsets.flatMap { listOf(it.reimbursementId, it.expenseId) }) + back.associateBy { it.id }
         val offsets = d.offsets.filter { it.reimbursementId in known && it.expenseId in known }
         check((dao.offsets().first() + offsets).filter { it.reimbursementId in known && it.expenseId in known }, known, book)
@@ -312,7 +368,9 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         dao.putRates(rates, forget = rates.map { it.currency } - held.toSet())
     }
 
-    private fun validate(t: Txn, book: Book): Txn {
+    private fun validate(txn: Txn, book: Book): Txn {
+        fun ref(s: String?) = s?.trim()?.ifEmpty { null }?.also { require(it.length <= 200) { "The reference is too long" } }
+        val t = txn.copy(externalRef = ref(txn.externalRef), toExternalRef = ref(txn.toExternalRef).takeIf { txn.kind == Kind.TRANSFER })
         val account = requireNotNull(book.account(t.accountId)) { "No account with id ${t.accountId}" }
         require(t.amount > 0) { "Amount must be greater than zero" }
         require(t.personId == null || book.person(t.personId) != null) { "No person with id ${t.personId}" }

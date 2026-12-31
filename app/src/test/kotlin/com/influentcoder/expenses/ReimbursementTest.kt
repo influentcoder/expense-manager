@@ -30,8 +30,8 @@ class ReimbursementTest {
 
     private fun JsonObject.s(key: String) = getValue(key).jsonPrimitive.content
     private fun JsonObject.list(key: String) = getValue(key).jsonArray.map { it.jsonObject }
-    private fun add(item: String) = mcp.ok("add_transactions", """{"transactions":[$item]}""").list("saved").single()
-    private fun update(id: String, fields: String) = mcp.ok("update_transactions", """{"transactions":[{"id":$id,$fields}]}""").list("saved").single()
+    private fun add(item: String) = mcp.ok("add_transactions", """{"transactions":[$item],"details":true}""").list("transactions").single()
+    private fun update(id: String, fields: String) = mcp.ok("update_transactions", """{"transactions":[{"id":$id,$fields}],"details":true}""").list("transactions").single()
     private fun refused(id: String, fields: String) = mcp.fails("update_transactions", """{"transactions":[{"id":$id,$fields}]}""")
     private fun expense(amount: String = "100", more: String = """"category":"Restaurants"""") = add("""{"amount":"$amount","date":"2025-11-10",$more}""").s("id")
     private fun back(amount: String, more: String, date: String = "2025-12-05") = add("""{"type":"reimbursement","amount":"$amount","date":"$date",$more}""")
@@ -100,7 +100,7 @@ class ReimbursementTest {
 
     @Test fun `a batch can pay back the same expense more than once`() {
         val e = expense()
-        val saved = mcp.ok("add_transactions", """{"transactions":[{"type":"reimbursement","amount":"70","reimburses":[{"expense":$e}]},{"type":"reimbursement","amount":"70","reimburses":[{"expense":$e}]}]}""").list("saved")
+        val saved = mcp.ok("add_transactions", """{"transactions":[{"type":"reimbursement","amount":"70","reimburses":[{"expense":$e}]},{"type":"reimbursement","amount":"70","reimburses":[{"expense":$e}]}],"details":true}""").list("transactions")
         assertEquals(listOf("0.00", "40.00"), saved.map { it.s("unlinked_amount") })
     }
 
@@ -164,7 +164,7 @@ class ReimbursementTest {
         val ids = (1..2).map { add("""{"type":"income","amount":"10","date":"2025-12-0$it","payee":"Shoe Shop","category":"Refund"}""").s("id") }
         val balance = balance()
         assertEquals("20.00", income(12))
-        val saved = mcp.ok("update_transactions", """{"transactions":[${ids.joinToString { """{"id":$it,"type":"reimbursement"}""" }}]}""").list("saved")
+        val saved = mcp.ok("update_transactions", """{"transactions":[${ids.joinToString { """{"id":$it,"type":"reimbursement"}""" }}],"details":true}""").list("transactions")
         assertEquals("the payee's usual category", listOf("Shopping/Clothes", "Shopping/Clothes"), saved.map { it.s("category") })
         assertEquals(listOf("0.00", "-20.00", balance), listOf(income(12), month(12).s("total"), balance()))
     }

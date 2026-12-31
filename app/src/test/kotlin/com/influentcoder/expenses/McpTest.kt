@@ -30,7 +30,7 @@ class McpTest {
 
     private fun JsonObject.s(key: String) = getValue(key).jsonPrimitive.content
     private fun JsonObject.list(key: String) = getValue(key).jsonArray.map { it.jsonObject }
-    private fun add(item: String) = mcp.ok("add_transactions", """{"transactions":[$item]}""").list("saved").single()
+    private fun add(item: String) = mcp.ok("add_transactions", """{"transactions":[$item],"details":true}""").list("transactions").single()
     private fun balance(account: String) = mcp.ok("get_overview").list("accounts").first { it.s("name") == account }.s("balance")
 
     // --- Protocol ---
@@ -61,7 +61,7 @@ class McpTest {
         assertEquals("2025-06-18", reply!!.getValue("result").jsonObject.s("protocolVersion"))
         assertEquals(202 to null, mcp.post("""{"jsonrpc":"2.0","method":"notifications/initialized"}"""))
         val list = mcp.post("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}""", mapOf("MCP-Protocol-Version" to "2025-06-18")).second!!.getValue("result").jsonObject
-        assertEquals(14, list.list("tools").size)
+        assertEquals(16, list.list("tools").size)
         assertNull(list["resultType"])
     }
 
@@ -100,9 +100,9 @@ class McpTest {
     @Test fun `converts foreign purchases and keeps a stated charge`() {
         val t = add("""{"amount":"10","currency":"usd","account":"Bank"}""")
         assertEquals("8.00" to "10.00", t.s("account_amount") to t.s("amount"))
-        val u = mcp.ok("update_transactions", """{"transactions":[{"id":${t.s("id")},"account_amount":"8.35"}]}""").list("saved").single()
+        val u = mcp.ok("update_transactions", """{"transactions":[{"id":${t.s("id")},"account_amount":"8.35"}],"details":true}""").list("transactions").single()
         assertEquals("8.35" to "10.00", u.s("account_amount") to u.s("amount"))
-        val noted = mcp.ok("update_transactions", """{"transactions":[{"id":${t.s("id")},"note":"Lunch"}]}""").list("saved").single()
+        val noted = mcp.ok("update_transactions", """{"transactions":[{"id":${t.s("id")},"note":"Lunch"}],"details":true}""").list("transactions").single()
         assertEquals("a note must not undo the stated charge", "8.35", noted.s("account_amount"))
         assertEquals("-8.35", balance("Bank"))
         assertTrue("exchange rate" in mcp.fails("add_transactions", """{"transactions":[{"amount":"10","currency":"THB"}]}"""))
@@ -146,7 +146,7 @@ class McpTest {
     }
 
     @Test fun `payees are shared, remembered and merged`() {
-        val saved = mcp.ok("add_transactions", """{"transactions":[{"amount":"5","payee":" Lidl ","category":"Groceries"},{"amount":"6","payee":"LIDL"},{"amount":"7","payee":"Lidl 1234","category":"Food"}]}""").list("saved")
+        val saved = mcp.ok("add_transactions", """{"transactions":[{"amount":"5","payee":" Lidl ","category":"Groceries"},{"amount":"6","payee":"LIDL"},{"amount":"7","payee":"Lidl 1234","category":"Food"}],"details":true}""").list("transactions")
         assertEquals(listOf("Lidl", "Lidl", "Lidl 1234"), saved.map { it.s("payee") })
         assertEquals("the usual category applies when none is given", "Food/Groceries", add("""{"amount":"8","payee":"lidl"}""").s("category"))
         assertEquals("an empty category means none", JsonNull, add("""{"amount":"8","payee":"lidl","category":""}""")["category"])
@@ -160,7 +160,7 @@ class McpTest {
         assertTrue("list_payees" in mcp.fails("list_transactions", """{"payee":"Lidl"}"""))
 
         val id = saved[0].s("id")
-        fun update(fields: String) = mcp.ok("update_transactions", """{"transactions":[{"id":$id,$fields}]}""").list("saved").single()
+        fun update(fields: String) = mcp.ok("update_transactions", """{"transactions":[{"id":$id,$fields}],"details":true}""").list("transactions").single()
         assertEquals("other changes keep the payee", "Aldi", update(""""note":"x"""").s("payee"))
         assertEquals(JsonNull, update(""""payee":""""")["payee"])
         assertEquals("1", mcp.ok("list_transactions", """{"payee":"none"}""").s("total_matches"))

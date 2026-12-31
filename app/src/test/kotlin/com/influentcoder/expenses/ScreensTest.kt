@@ -18,6 +18,7 @@ import androidx.compose.ui.test.performTextInput
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.influentcoder.expenses.data.Card
 import com.influentcoder.expenses.data.Kind
+import com.influentcoder.expenses.data.StatementRow
 import com.influentcoder.expenses.data.Txn
 import com.influentcoder.expenses.ui.ExpensesTheme
 import com.influentcoder.expenses.ui.Main
@@ -310,5 +311,31 @@ class ScreensTest {
         compose.onNodeWithContentDescription("Save").assertIsDisplayed()
         compose.onNodeWithText("Food").assertIsDisplayed()
         shot("people-small")
+    }
+
+    @Test fun `an import is undone from the settings`() {
+        runBlocking {
+            vm.repo.sampleData()
+            vm.repo.importStatement(1, listOf(-1_234L to "Kiosk", -5_678L to "Museum").map { (a, s) -> StatementRow(LocalDate.now(), a, s, pending = s == "Museum") }, null, apply = true)
+        }
+        val before = all().size
+        show()
+        compose.onNodeWithText("Activity").performClick()
+        await("pending")
+        shot("activity-pending")
+        tap("Museum")
+        await("Pending")
+        shot("edit-pending")
+        compose.onNodeWithContentDescription("Close").performClick()
+        compose.onNodeWithText("Settings").performClick()
+        tap("Statement imports")
+        await("2 new")
+        shot("imports")
+        compose.onNodeWithText("2 new", substring = true).performClick()
+        await("Undo this import?")
+        shot("undo-import")
+        tap("Undo import")
+        awaitCount(before - 2)
+        await("show up here")
     }
 }

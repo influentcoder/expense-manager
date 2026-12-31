@@ -27,12 +27,12 @@ class StatementTest {
     private fun JsonObject.s(key: String) = getValue(key).jsonPrimitive.content
     private fun JsonObject.list(key: String) = getValue(key).jsonArray.map { it.jsonObject }
     private fun JsonObject.statuses() = list("rows").map { it.s("status") }
-    private fun add(item: String) = mcp.ok("add_transactions", """{"transactions":[$item]}""").list("saved").single().s("id")
+    private fun add(item: String) = mcp.ok("add_transactions", """{"transactions":[$item],"details":true}""").list("transactions").single().s("id")
     private fun all() = mcp.ok("list_transactions").list("transactions")
     private fun row(date: String, amount: String, text: String, more: String = "") = """{"date":"2026-03-$date","amount":"$amount","text":"$text"${if (more.isEmpty()) "" else ",$more"}}"""
     private fun args(rows: List<String>, account: String, more: String) = """{"account":"$account","rows":[${rows.joinToString()}]$more}"""
     private fun preview(vararg rows: String, account: String = "Bank", more: String = "") = mcp.ok("import_statement", args(rows.toList(), account, more))
-    private fun apply(vararg rows: String, account: String = "Bank", more: String = "") = preview(*rows, account = account, more = "$more,\"apply\":true")
+    private fun apply(vararg rows: String, account: String = "Bank", more: String = "") = preview(*rows, account = account, more = "$more,\"apply\":true,\"details\":true")
     private fun spent() = mcp.ok("summarize", """{"from":"2026-01-01","to":"2026-12-31"}""").s("total")
 
     @Test fun `a preview saves nothing and importing twice adds nothing`() {
@@ -45,7 +45,7 @@ class StatementTest {
         val done = apply(*rows, more = ""","closing_balance":"980"""")
         assertEquals("988.10" to "-8.10", done.s("app_balance") to done.s("bank_minus_app"))
         val again = apply(*rows, row("02", "-2.45", "TRAMWAY"))
-        assertEquals("identical rows are counted, not merged", "4" to "1", again.s("already_imported") to again.s("new"))
+        assertEquals("identical rows are counted, not merged", "4" to "1", again.s("exact_duplicate") to again.s("new"))
         assertEquals(5, all().size)
     }
 
@@ -71,17 +71,17 @@ class StatementTest {
         val id = add("""{"amount":"10","date":"2026-03-05","payee":"Aldi"}""")
         val row = row("05", "-10", "CINEMA", """"payee":"Cinema"""")
         val r = apply(row, row("06", "-4", "KIOSK"))
-        assertEquals(listOf("needs_decision", "new"), r.statuses())
+        assertEquals(listOf("possible_duplicate", "new"), r.statuses())
         assertEquals(id, r.list("rows")[0].list("candidates").single().s("id"))
         assertEquals("the rest was saved", 2, all().size)
         val answer = row.dropLast(1) + ""","transaction":$id}"""
-        assertEquals("1" to "1", apply(answer, row("06", "-4", "KIOSK")).let { it.s("matched") to it.s("already_imported") })
+        assertEquals("1" to "1", apply(answer, row("06", "-4", "KIOSK")).let { it.s("matched") to it.s("exact_duplicate") })
         assertTrue("already belongs" in mcp.fails("import_statement", args(listOf(row("09", "-10", "X", """"transaction":$id""")), "Bank", "")))
     }
 
     @Test fun `a differently worded copy of an imported row is not added silently`() {
         apply(row("05", "-10", "PAY NOODLE BAR"))
-        assertEquals("needs_decision", preview(row("05", "-10", "Noodle Bar")).statuses().single())
+        assertEquals("possible_duplicate", preview(row("05", "-10", "Noodle Bar")).statuses().single())
         assertEquals("new", preview(row("05", "-10", "Noodle Bar", """"transaction":"new"""")).statuses().single())
     }
 
@@ -119,7 +119,7 @@ class StatementTest {
         val t = all().single()
         assertEquals(listOf("transfer", "Bank", "Cash"), listOf(t.s("type"), t.s("account"), t.s("to_account")))
         assertEquals("0.00", spent())
-        assertEquals("both statements stay imported", "1", apply(row("05", "-200", "TRANSFER 12")).s("already_imported"))
+        assertEquals("both statements stay imported", "1", apply(row("05", "-200", "TRANSFER 12")).s("exact_duplicate"))
     }
 
     @Test fun `reports what the bank does not have`() {

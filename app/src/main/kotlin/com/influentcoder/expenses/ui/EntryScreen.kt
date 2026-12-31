@@ -182,6 +182,7 @@ private fun Details(vm: MainViewModel, entry: Entry, book: Book) {
             AccountChip(entry, book)
         }
         if (book.people.isNotEmpty()) PersonChip(entry, book)
+        if (entry.original?.pending == true) FilterChip(entry.pending, { entry.pending = !entry.pending }, { Text("Pending") })
         DateChip(entry)
         AssistChip({ editingNote = true }, { Text(entry.note.ifEmpty { "Note" }, maxLines = 1, overflow = TextOverflow.Ellipsis) })
         if (entry.kind == Kind.EXPENSE && entry.original == null) AwaitingChip(entry)

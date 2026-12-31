@@ -34,8 +34,8 @@ class PeopleTest {
     private fun JsonObject.s(key: String) = getValue(key).jsonPrimitive.content
     private fun JsonObject.has(key: String) = key in this
     private fun JsonObject.list(key: String) = getValue(key).jsonArray.map { it.jsonObject }
-    private fun add(item: String) = mcp.ok("add_transactions", """{"transactions":[$item]}""").list("saved").single()
-    private fun update(id: String, fields: String) = mcp.ok("update_transactions", """{"transactions":[{"id":$id,$fields}]}""").list("saved").single()
+    private fun add(item: String) = mcp.ok("add_transactions", """{"transactions":[$item],"details":true}""").list("transactions").single()
+    private fun update(id: String, fields: String) = mcp.ok("update_transactions", """{"transactions":[{"id":$id,$fields}],"details":true}""").list("transactions").single()
     private fun list(filter: String) = mcp.ok("list_transactions", "{$filter}").list("transactions")
     private fun november(more: String) = mcp.ok("summarize", """{"from":"2026-11-01","to":"2026-11-30",$more}""")
     private fun JsonObject.groups() = list("groups").associate { it.s("name") to it.s("total") }
@@ -65,7 +65,7 @@ class PeopleTest {
         assertEquals(mapOf("My Visa" to "67.15", "Anna's Visa" to "29.90"), november(""""account":"Visa bill","group_by":"card"""").groups())
         assertEquals("29.90", november(""""account":"Visa bill","person":"Anna"""").s("total"))
         assertEquals(3 to 2, list(""""person":"anna"""").size to list(""""person":"Me"""").size)
-        assertEquals("import again: nothing new", "5", mcp.ok("import_statement", """{"account":"Visa bill","rows":[$rows]}""").s("already_imported"))
+        assertEquals("import again: nothing new", "5", mcp.ok("import_statement", """{"account":"Visa bill","rows":[$rows]}""").s("exact_duplicate"))
     }
 
     @Test fun `a card sets account and person, and the person can be someone else`() {
@@ -103,8 +103,8 @@ class PeopleTest {
         val forBob = mcp.ok("save_person", """{"name":"Bob"}""").let { add("""{"amount":"30","date":"2026-11-05","account":"Visa bill","person":"Bob"}""") }.s("id")
         val other = add("""{"amount":"44","date":"2026-11-05","card":"1111"}""").s("id")
         fun row(amount: String) = """{"date":"2026-11-06","amount":"-$amount","text":"SHOP","card":"2222"}"""
-        val r = mcp.ok("import_statement", """{"account":"Visa bill","rows":[${row("12")},${row("30")},${row("44")}],"apply":true}""").list("rows")
-        assertEquals("another card is asked about", listOf("matched", "matched", "needs_decision"), r.map { it.s("status") })
+        val r = mcp.ok("import_statement", """{"account":"Visa bill","rows":[${row("12")},${row("30")},${row("44")}],"apply":true,"details":true}""").list("rows")
+        assertEquals("another card is asked about", listOf("matched", "matched", "possible_duplicate"), r.map { it.s("status") })
         val t = list("").associateBy { it.s("id") }
         assertEquals(listOf("Anna", "Bob", "Me"), listOf(plain, forBob, other).map { t.getValue(it).s("person") })
         assertEquals(listOf("Anna's Visa", "Anna's Visa", "My Visa"), listOf(plain, forBob, other).map { t.getValue(it).s("card") })

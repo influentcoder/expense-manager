@@ -191,7 +191,7 @@ fun TxnRow(t: Txn, book: Book, confirmed: Boolean, paidBack: Long?, onClick: () 
         t.note.takeIf { payee != null && it.isNotEmpty() },
         if (to != null) "${account.name} → ${to.name}" else book.card(t.cardId)?.label ?: account.name,
         book.person(t.personId)?.name,
-        if (confirmed) "✓ bank" else "added by AI".takeIf { t.viaAi },
+        if (t.pending) "pending" else if (confirmed) "✓ bank" else "added by AI".takeIf { t.viaAi },
     ).joinToString(" · ")
     Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 20.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(category?.emoji ?: if (to != null) "🔁" else "❔", Modifier.width(36.dp), fontSize = 20.sp)
