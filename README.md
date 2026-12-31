@@ -6,6 +6,7 @@ Everything stays on the phone, and an AI assistant on the same phone can work wi
 - Accounts in any currency, with transfers between them and totals in a home currency
 - Purchases in a foreign currency, converted at the day's rate or at the amount you were actually charged
 - Payees that remember their usual category
+- Money back for shared or refunded expenses, which lowers spending instead of counting as income, and a list of what is still owed
 - Bank statements matched with what you entered, through an AI assistant
 - Categories with one level of sub-categories, all editable
 - Monthly breakdown by category

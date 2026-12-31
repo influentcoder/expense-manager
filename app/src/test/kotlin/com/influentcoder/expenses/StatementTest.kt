@@ -130,6 +130,23 @@ class StatementTest {
         assertTrue("rows[1]" in mcp.fails("import_statement", args(listOf(row("01", "-1", "A"), row("01", "0", "B")), "Bank", "")))
     }
 
+    @Test fun `money back is matched, and only marked rows become new money back`() {
+        val expense = add("""{"amount":"100","date":"2026-03-01","category":"Restaurants"}""")
+        val back = add("""{"type":"reimbursement","amount":"80","date":"2026-03-09","reimburses":[{"expense":$expense}]}""")
+        val r = apply(row("10", "80", "ALEX"), row("11", "15", "SHOP REFUND", """"type":"reimbursement","category":"Clothes""""), row("12", "7", "SOMEONE"))
+        assertEquals(listOf("matched", "new", "new"), r.statuses())
+        assertEquals(back, r.list("rows")[0].s("transaction"))
+        assertEquals(listOf("reimbursement", "reimbursement", "income"), r.list("rows").map { it.s("type") })
+        assertTrue("money in" in mcp.fails("import_statement", args(listOf(row("11", "-15", "X", """"type":"reimbursement"""")), "Bank", "")))
+        assertTrue("unlink" in mcp.fails("import_statement", args(listOf(row("01", "-100", "X", """"other_account":"Cash","transaction":$expense""")), "Bank", "")))
+    }
+
+    @Test fun `the bank's amount can't undercut what was paid back`() {
+        val expense = add("""{"amount":"100","currency":"USD","date":"2026-03-05"}""")
+        add("""{"type":"reimbursement","amount":"80","date":"2026-03-09","reimburses":[{"expense":$expense}]}""")
+        assertEquals("needs_decision", apply(row("06", "-79.50", "DINER")).statuses().single())
+    }
+
     @Test fun `deleting a transaction lets the statement bring it back`() {
         val id = apply(row("05", "-10", "KIOSK")).list("rows").single().s("transaction")
         mcp.ok("delete_transactions", """{"ids":[$id]}""")

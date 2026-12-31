@@ -8,7 +8,9 @@ import com.influentcoder.expenses.data.Book
 import com.influentcoder.expenses.data.Draft
 import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.Money
+import com.influentcoder.expenses.data.Offset
 import com.influentcoder.expenses.data.Txn
+import com.influentcoder.expenses.data.offset
 import java.time.LocalDate
 
 /**
@@ -37,6 +39,18 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
     var second by mutableStateOf<String?>(null)
         private set
     var editingSecond by mutableStateOf(false)
+
+    var awaiting by mutableStateOf(original?.awaiting ?: false)
+
+    /** An expense this money is for. Without an [amount], in the expense's currency, it covers as much as it can. */
+    class Link(val expense: Txn, val outstanding: Long, val amount: Long? = null, val received: Long? = null)
+
+    var links by mutableStateOf(emptyList<Link>())
+        private set
+    private var linksChanged = false
+
+    /** True while the amount is what the linked expenses add up to, not one that was typed. */
+    private var amountFromLinks = false
 
     private var loaded = original == null
 
@@ -89,9 +103,34 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
         if (editingSecond) {
             second = s.ifEmpty { null }
         } else {
+            amountFromLinks = false
             amount = s
             second = null
         }
+    }
+
+    /** Shows the links that are stored, unless they were changed here already. */
+    fun loadLinks(stored: List<Link>) { if (!linksChanged) links = stored }
+
+    fun changeLinks(new: List<Link>, book: Book) {
+        links = new
+        linksChanged = true
+        val currency = account(book)?.currency
+        if (foreign == null && currency != null && (amount.isEmpty() || amountFromLinks)) {
+            val total = new.sumOf { l ->
+                l.received ?: book.account(l.expense.accountId)?.let { book.convert(l.amount ?: l.outstanding, it.currency, currency, date ?: LocalDate.now()) } ?: 0
+            }
+            amount = if (total > 0) text(total, currency) else ""
+            amountFromLinks = true
+        }
+        guessCategory(book)
+    }
+
+    /** Spreads the money over the linked expenses, in order. Null if the links didn't change. */
+    private fun offsets(t: Txn, book: Book): List<Offset>? {
+        if (kind != Kind.REIMBURSEMENT || (!linksChanged && links.isEmpty())) return null
+        var left = t.amount
+        return links.map { l -> book.offset(t, l.expense, left, l.outstanding, l.amount, l.received).also { left -= it.received } }
     }
 
     fun pickCategory(id: Long) {
@@ -107,7 +146,7 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
 
     private fun guessCategory(book: Book) {
         if (categoryId != null && !guessed) return
-        categoryId = book.usualCategory(payee, kind)
+        categoryId = links.firstOrNull()?.expense?.categoryId?.takeIf { kind == Kind.REIMBURSEMENT } ?: book.usualCategory(payee, kind)
         guessed = categoryId != null
     }
 
@@ -145,14 +184,14 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
     }
 
     /** Null while something needed is missing. */
-    fun toDraft(book: Book): Draft? = toTxn(book)?.let { Draft(it, payee) }
+    fun toDraft(book: Book): Draft? = toTxn(book)?.let { Draft(it, payee, offsets(it, book)) }
 
     fun toTxn(book: Book): Txn? {
         val account = account(book) ?: return null
         val entered = minor(book).takeIf { it > 0 } ?: return null
         val converted = if (secondCurrency(book) != null) secondMinor(book)?.takeIf { it > 0 } ?: return null else null
         val base = original ?: Txn(kind = kind, date = LocalDate.now(), accountId = 0, amount = 0)
-        val t = base.copy(kind = kind, date = date ?: LocalDate.now(), accountId = account.id, note = note)
+        val t = base.copy(kind = kind, date = date ?: LocalDate.now(), accountId = account.id, note = note, awaiting = awaiting && kind == Kind.EXPENSE)
         if (kind == Kind.TRANSFER) {
             val to = book.account(toAccountId)?.takeIf { it.id != account.id } ?: return null
             return t.copy(amount = entered, toAccountId = to.id, toAmount = converted ?: entered, categoryId = null)
@@ -166,6 +205,11 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
     }
 
     companion object {
+        fun paidBack(expense: Txn, outstanding: Long, book: Book, account: Long) = Entry(lastAccount = account).apply {
+            changeKind(Kind.REIMBURSEMENT, book)
+            changeLinks(listOf(Link(expense, outstanding)), book)
+        }
+
         fun append(old: String, key: Char, decimals: Int): String = when {
             key == '.' -> if (decimals == 0 || '.' in old) old else old.ifEmpty { "0" } + "."
             '.' in old -> if (old.substringAfter('.').length < decimals) old + key else old

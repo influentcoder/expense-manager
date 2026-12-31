@@ -3,6 +3,8 @@ package com.influentcoder.expenses
 import android.database.sqlite.SQLiteDatabase
 import com.influentcoder.expenses.data.Draft
 import com.influentcoder.expenses.data.ExpenseDb
+import com.influentcoder.expenses.data.Kind
+import com.influentcoder.expenses.data.Offset
 import com.influentcoder.expenses.data.Prefs
 import com.influentcoder.expenses.data.Repo
 import com.influentcoder.expenses.data.StatementRow
@@ -74,5 +76,22 @@ class MigrationTest {
         val result = repo.importStatement(1, listOf(row), null, apply = true)
         assertEquals(mapOf(0 to 7L) to 8750L, result.ids to result.balance)
         assertEquals(1, repo.currentBook().payees.single().uses)
+    }
+
+    @Test fun `version 3 keeps refunds as income`() = runBlocking {
+        create(
+            3,
+            "INSERT INTO account(id, name, currency, opening) VALUES (1, 'DBS', 'SGD', 10000)",
+            "INSERT INTO category(id, name, emoji, income) VALUES (1, 'Food', '', 0), (2, 'Refund', '', 1)",
+            "INSERT INTO txn(id, kind, date, accountId, amount, categoryId, note, createdAt) VALUES (7, 'EXPENSE', '2026-12-28', 1, 1250, 1, '', 5), (8, 'INCOME', '2026-12-29', 1, 250, 2, '', 5)",
+            "INSERT INTO bank_line(accountId, txnId, date, amount, text) VALUES (1, 7, '2026-12-28', -1250, 'KIOSK')",
+        )
+        val repo = Repo(ExpenseDb.open(context).dao(), Prefs(context), CoroutineScope(Dispatchers.Default))
+        val day = LocalDate.of(2026, 12, 28)
+        val txns = repo.between(day, day.plusDays(1)).first().associateBy { it.id }
+        assertEquals(listOf(Kind.EXPENSE, Kind.INCOME), listOf(7L, 8L).map { txns.getValue(it).kind })
+        assertEquals(listOf(7L), repo.onStatement(day, day).first())
+        repo.save(Draft(txns.getValue(8).copy(kind = Kind.REIMBURSEMENT, categoryId = 1), offsets = listOf(Offset(8, 7, 250, 250))))
+        assertEquals("the balance doesn't change", 9000L, repo.currentBook().balances.single().balance)
     }
 }

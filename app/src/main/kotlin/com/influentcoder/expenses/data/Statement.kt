@@ -23,6 +23,8 @@ class StatementRow(
     val txnId: Long? = null,
     /** Decided by hand: this row matches nothing that exists. */
     val isNew: Boolean = false,
+    /** Money that came back for something spent, rather than income. */
+    val reimbursement: Boolean = false,
 )
 
 enum class RowStatus { ALREADY_IMPORTED, MATCHED, NEW, NEEDS_DECISION }
@@ -42,6 +44,8 @@ class StatementMatcher(
     private val lines: List<BankLine>,
     /** Payees by [key] of the text they had on earlier statements. */
     private val learned: Map<String, Long>,
+    /** How much of a transaction is linked to reimbursements or expenses, by id. It can't become less than that. */
+    private val tied: Map<Long, Long>,
 ) {
     private val payeeByKey = book.payees.associate { key(it.payee.name) to it.payee }
     private val linked = lines.mapTo(HashSet()) { it.txnId }
@@ -78,12 +82,18 @@ class StatementMatcher(
         // The best pairs first, so that a transaction goes to the row it fits best.
         open().flatMap { i -> free.mapNotNull { t -> fit(rows[i], t)?.takeIf { !it.conflict }?.let { Triple(i, t, it) } } }
             .sortedWith(compareBy({ it.third.score }, { it.first }, { it.second.id }))
-            .forEach { (i, t, _) -> if (plans[i] == null && free.remove(t)) at(i) { plans[i] = RowPlan(rows[i], RowStatus.MATCHED, merge(rows[i], t)) } }
+            .forEach { (i, t, _) ->
+                if (plans[i] == null && free.remove(t)) at(i) {
+                    val r = rows[i]
+                    plans[i] = if (abs(r.amount) < (tied[t.id] ?: 0)) RowPlan(r, RowStatus.NEEDS_DECISION, reason = "The bank's amount is less than what is linked to this transaction as reimbursed", candidates = listOf(t))
+                    else RowPlan(r, RowStatus.MATCHED, merge(r, t))
+                }
+            }
 
         for (i in open()) at(i) {
             val r = rows[i]
             val conflicts = free.filter { fit(r, it)?.conflict == true }
-            val otherSides = if (r.otherAccountId == null) free.filter { mayBeOtherSide(r, it) } else emptyList()
+            val otherSides = if (r.otherAccountId == null && !r.reimbursement) free.filter { mayBeOtherSide(r, it) } else emptyList()
             plans[i] = when {
                 conflicts.isNotEmpty() -> RowPlan(r, RowStatus.NEEDS_DECISION, reason = "The amount matches, but the payee is different", candidates = conflicts)
                 otherSides.isNotEmpty() -> RowPlan(r, RowStatus.NEEDS_DECISION, reason = "May be a transfer: another account has the opposite amount", candidates = otherSides)
@@ -98,6 +108,7 @@ class StatementMatcher(
     /** Null when [t] can't be what [r] shows. */
     private fun fit(r: StatementRow, t: Txn): Fit? {
         val transfer = t.kind == Kind.TRANSFER
+        if (r.otherAccountId != null && t.id in tied) return null
         val exact = when {
             r.otherAccountId != null && transfer && r.otherAccountId != t.accountId && r.otherAccountId != t.toAccountId -> return null
             isOtherSide(r, t) -> t.amount == (r.otherAmount ?: abs(r.amount).takeIf { currency(t.accountId) == account.currency } ?: return null)
@@ -136,7 +147,8 @@ class StatementMatcher(
     private fun ownLeg(t: Txn): Long? = t.effectOn(account.id)
 
     private fun create(r: StatementRow): RowPlan {
-        val base = Txn(kind = if (r.amount < 0) Kind.EXPENSE else Kind.INCOME, date = r.date, accountId = account.id, amount = abs(r.amount), viaAi = true)
+        val kind = if (r.amount < 0) Kind.EXPENSE else if (r.reimbursement) Kind.REIMBURSEMENT else Kind.INCOME
+        val base = Txn(kind = kind, date = r.date, accountId = account.id, amount = abs(r.amount), viaAi = true)
         if (r.otherAccountId != null) return RowPlan(r, RowStatus.NEW, Draft(transfer(r, base, null)))
         val payee = payeeOf(r)
         return RowPlan(r, RowStatus.NEW, fill(r, if (payee == null) base.copy(note = r.text.trim()) else base))
@@ -153,9 +165,10 @@ class StatementMatcher(
 
     private fun fill(r: StatementRow, t: Txn): Draft {
         val payee = book.payee(t.payeeId)?.name ?: payeeOf(r)
+        val given = r.categoryId?.takeIf { book.category(it)?.income == (t.kind == Kind.INCOME) }
         return Draft(
             t.copy(
-                categoryId = t.categoryId ?: r.categoryId ?: payee?.let { book.usualCategory(it, t.kind) },
+                categoryId = t.categoryId ?: given ?: payee?.let { book.usualCategory(it, t.kind) },
                 origAmount = t.origAmount ?: r.origAmount, origCurrency = t.origCurrency ?: r.origCurrency,
             ),
             payee,
@@ -164,6 +177,7 @@ class StatementMatcher(
 
     private fun transfer(r: StatementRow, t: Txn, known: Long?): Txn {
         val other = requireNotNull(book.account(r.otherAccountId)) { "No account with id ${r.otherAccountId}" }
+        require(t.id !in tied) { "Transaction ${t.id} is linked to a reimbursement; unlink it before making it a transfer" }
         val amount = abs(r.amount)
         val otherAmount = if (other.currency == account.currency) amount else known ?: r.otherAmount
             ?: requireNotNull(book.convert(amount, account.currency, other.currency, r.date)) { "No ${account.currency}-${other.currency} exchange rate; give other_amount" }

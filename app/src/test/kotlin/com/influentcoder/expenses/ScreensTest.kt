@@ -3,7 +3,11 @@ package com.influentcoder.expenses
 import androidx.compose.material3.Surface
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -114,6 +118,70 @@ class ScreensTest {
         runBlocking { vm.repo.renamePayee(vm.repo.currentBook().payee("Lidle")!!.payee.id, "lidl") }
         compose.waitUntil(5_000) { compose.waitForIdle(); vm.repo.book.value?.payee("Lidle") == null }
         assertEquals(3, vm.repo.book.value?.payee("Lidl")?.uses)
+    }
+
+    @Test fun `money back is recorded from the expense and leaves the net`() {
+        runBlocking { vm.repo.sampleData() }
+        val expense = all().first { it.note == "Dinner with Sam" }
+        runBlocking { vm.repo.save(expense.copy(awaiting = true)) }
+        show()
+        compose.onNodeWithText("Activity").performClick()
+        tap("Awaiting reimbursement (1)")
+        await("Dinner with Sam")
+        shot("awaiting")
+        tap("Dinner with Sam")
+        await("Record money back")
+        shot("edit-awaiting")
+        tap("Record money back")
+        await("For Dinner with Sam")
+        shot("money-back")
+        val before = all().size
+        compose.onNodeWithContentDescription("Save").performClick()
+        awaitCount(before + 1)
+        val t = all().maxBy { it.id }
+        assertEquals(listOf(Kind.REIMBURSEMENT, expense.amount, expense.categoryId), listOf(t.kind, t.amount, t.categoryId))
+        assertEquals(expense.id, runBlocking { vm.repo.offsets().first() }.single().expenseId)
+        await("Spent, net")
+        shot("activity-net")
+        assertEquals(0, compose.onAllNodesWithText("Awaiting reimbursement (1)").fetchSemanticsNodes().size)
+    }
+
+    @Test fun `money back can be linked to several expenses`() {
+        runBlocking { vm.repo.sampleData() }
+        show()
+        val before = all().size
+        tap("Money back")
+        tap("For which expense?")
+        tap("Netflix")
+        tap("Dinner with Sam")
+        shot("link-expenses")
+        tap("Done")
+        await("For 2 expenses")
+        compose.onNodeWithContentDescription("Save").performClick()
+        awaitCount(before + 1)
+        assertEquals(1_199L + 4_350L, all().maxBy { it.id }.amount)
+        assertEquals(2, runBlocking { vm.repo.offsets().first() }.size)
+    }
+
+    @Test fun `only ticked refunds are converted`() {
+        runBlocking {
+            vm.repo.sampleData()
+            val refund = vm.repo.currentBook().categories.first { it.name == "Refund" }.id
+            listOf("Shoes", "Lamp").forEach { vm.repo.save(Txn(kind = Kind.INCOME, date = LocalDate.now(), accountId = 1, amount = 500, categoryId = refund, note = it)) }
+        }
+        val balance = runBlocking { vm.repo.currentBook() }.balances.map { it.balance }
+        show()
+        compose.onNodeWithText("Settings").performClick()
+        tap("Convert refunds")
+        tap("Shoes")
+        shot("refunds")
+        tap("Convert 1…")
+        await("Money back for")
+        compose.onNode(hasScrollToNodeAction() and hasAnyAncestor(isDialog())).performScrollToNode(hasText("🛍️ Shopping"))
+        tap("🛍️ Shopping")
+        compose.waitUntil(5_000) { compose.waitForIdle(); all().any { it.kind == Kind.REIMBURSEMENT } }
+        assertEquals(listOf(Kind.REIMBURSEMENT, Kind.INCOME), listOf("Shoes", "Lamp").map { n -> all().first { it.note == n }.kind })
+        assertEquals(balance, runBlocking { vm.repo.currentBook() }.balances.map { it.balance })
     }
 
     @Test fun `transfer between currencies`() {

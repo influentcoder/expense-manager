@@ -9,14 +9,20 @@ import com.influentcoder.expenses.data.Category
 import com.influentcoder.expenses.data.Draft
 import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.Money
+import com.influentcoder.expenses.data.Offset
 import com.influentcoder.expenses.data.Payee
 import com.influentcoder.expenses.data.PayeeInfo
 import com.influentcoder.expenses.data.Repo
 import com.influentcoder.expenses.data.RowPlan
 import com.influentcoder.expenses.data.RowStatus
+import com.influentcoder.expenses.data.Spending
+import com.influentcoder.expenses.data.SpendingSum
 import com.influentcoder.expenses.data.StatementRow
 import com.influentcoder.expenses.data.Sum
 import com.influentcoder.expenses.data.Txn
+import com.influentcoder.expenses.data.offset
+import com.influentcoder.expenses.data.outstanding
+import com.influentcoder.expenses.data.spending
 import java.io.File
 import java.math.BigDecimal
 import java.time.LocalDate
@@ -28,6 +34,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
@@ -52,7 +59,8 @@ class Tools(private val repo: Repo, private val dbFile: File) {
     val instructions = "The user's personal expense ledger, stored on this phone. Call get_overview first: it returns the " +
         "accounts, categories, home currency and today's date. Refer to accounts by name and categories as \"Food\" or " +
         "\"Food/Groceries\". Before using a payee that may be new, look for it with list_payees, so that each has a single " +
-        "spelling. Amounts are decimal strings, always positive; `type` gives the direction. For a bank statement, use import_statement rather than add_transactions."
+        "spelling. Amounts are decimal strings, always positive; `type` gives the direction. Money that comes back for something spent (a refund, a " +
+        "friend's or employer's share) is a reimbursement, not income. For a bank statement, use import_statement rather than add_transactions."
 
     private val all = listOf(
         Tool(
@@ -70,7 +78,8 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                 "account":{"type":"string","description":"Account name or id"},
                 "category":{"type":"string","description":"Category; a top-level one includes its sub-categories. \"none\" finds uncategorised ones"},
                 "payee":{"type":"string","description":"Payee name or id. \"none\" finds those without one"},
-                "type":{"type":"string","enum":["expense","income","transfer"]},
+                "type":{"type":"string","enum":["expense","income","transfer","reimbursement"]},
+                "awaiting_reimbursement":{"type":"boolean","description":"true finds expenses still to be paid back, and adds up what is outstanding"},
                 "text":{"type":"string","description":"Text contained in the payee's name or the note"},
                 "limit":{"type":"integer","minimum":1,"maximum":500,"default":50},
                 "offset":{"type":"integer","minimum":0,"default":0}},"additionalProperties":false}""",
@@ -102,7 +111,9 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         ) { delete(it) },
         Tool(
             "summarize",
-            "Totals in the home currency for a period, using the exchange rate of each transaction's date. Transfers are excluded.",
+            "Totals in the home currency for a period, using the exchange rate of each transaction's date. Transfers are excluded. " +
+                "For expenses, `total` is net: `gross` minus `reimbursed`. Money back counts in the period, category and payee of the " +
+                "expense it is linked to, whenever it arrived; without a link, in its own.",
             """{"type":"object","properties":{
                 "from":{"type":"string","description":"First date, YYYY-MM-DD"},
                 "to":{"type":"string","description":"Last date, YYYY-MM-DD; default today"},
@@ -115,8 +126,9 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             "query",
             "Run one read-only SQLite SELECT for questions the other tools can't answer. Tables: " +
                 "account(id, name, currency, opening, archived); category(id, parentId, name, emoji, income, archived); " +
-                "payee(id, name); txn(id, kind 'EXPENSE'|'INCOME'|'TRANSFER', date 'YYYY-MM-DD', accountId, amount, categoryId, payeeId, toAccountId, toAmount, " +
-                "origAmount, origCurrency, note, viaAi, createdAt); rate(currency, day, perEur). Amounts are positive integers in minor " +
+                "payee(id, name); txn(id, kind 'EXPENSE'|'INCOME'|'TRANSFER'|'REIMBURSEMENT', date 'YYYY-MM-DD', accountId, amount, categoryId, payeeId, toAccountId, toAmount, " +
+                "origAmount, origCurrency, note, viaAi, createdAt, awaiting); reimbursement(reimbursementId, expenseId, received in the currency " +
+                "of the reimbursement's account, amount in that of the expense's account); rate(currency, day, perEur). Amounts are positive integers in minor " +
                 "units (cents) of the account's currency, so don't add up different currencies. Returns at most 500 rows.",
             """{"type":"object","properties":{"sql":{"type":"string"}},"required":["sql"],"additionalProperties":false}""",
             readOnly = true,
@@ -138,6 +150,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                     "original_currency":{"type":"string"},
                     "payee":{"type":"string","description":"A clean name, such as \"Lidl\". Only needed when the preview shows none or a wrong one; the app remembers it for this text"},
                     "category":{"type":"string","description":"Default: the one last used with the payee"},
+                    "type":{"type":"string","enum":["reimbursement"],"description":"For money in that pays back something spent, such as a refund; the category is then an expense one. Otherwise money in is income. Link it to its expenses afterwards with update_transactions"},
                     "other_account":{"type":"string","description":"The user's own account at the other end: top-ups, currency exchanges, cash withdrawals, credit card bills. Makes the row a transfer, which counts as neither spending nor income"},
                     "other_amount":{"type":["string","number"],"description":"Positive amount in the other account's currency, if different"},
                     "transaction":{"type":["string","integer"],"description":"To settle a decision: the id of the transaction this row is, or \"new\""}},
@@ -203,13 +216,18 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         val book = repo.currentBook()
         val today = LocalDate.now()
         val month = repo.between(today.withDayOfMonth(1), today.withDayOfMonth(today.lengthOfMonth())).first()
-        fun total(kind: Kind) = Sum.of(month.filter { it.kind == kind }, book::homeAmount)
+        val offsets = repo.offsets().first()
+        val spent = SpendingSum.of(book.spending(month, offsets))
+        val awaiting = repo.awaiting().first()
         return buildJsonObject {
             put("today", today.toString())
             put("home_currency", book.home)
             put("this_month", buildJsonObject {
-                put("spent", total(Kind.EXPENSE).total.dec(book.home))
-                put("income", total(Kind.INCOME).total.dec(book.home))
+                put("spent", spent.net.dec(book.home)); put("spent_gross", spent.gross.dec(book.home)); put("reimbursed", spent.reimbursed.dec(book.home))
+                put("income", Sum.of(month.filter { it.kind == Kind.INCOME }, book::homeAmount).total.dec(book.home))
+            })
+            if (awaiting.isNotEmpty()) put("awaiting_reimbursement", buildJsonObject {
+                put("expenses", awaiting.size); put("outstanding", book.outstanding(awaiting, offsets).total.dec(book.home))
             })
             val total = book.totalBalance(today)
             put("total_balance", total.total.dec(book.home))
@@ -245,9 +263,12 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         val noPayee = a.str("payee").equals("none", ignoreCase = true)
         val payee = a.str("payee")?.takeIf { !noPayee }?.let { book.findPayee(it).id }
         val text = a.str("text")
+        val awaiting = a.bool("awaiting_reimbursement")
+        val offsets = repo.offsets().first()
         val found = repo.between(a.date("from") ?: LocalDate.of(1, 1, 1), a.date("to") ?: LocalDate.of(9999, 12, 31)).first().filter { t ->
             (account == null || t.accountId == account || t.toAccountId == account) &&
                 (kind == null || t.kind == kind) &&
+                (awaiting == null || (t.awaiting && offsets.outstanding(t) > 0) == awaiting) &&
                 (!uncategorised || (t.categoryId == null && t.kind != Kind.TRANSFER)) &&
                 (category == null || t.categoryId == category || book.category(t.categoryId)?.parentId == category) &&
                 (!noPayee || (t.payeeId == null && t.kind != Kind.TRANSFER)) &&
@@ -259,7 +280,8 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         return buildJsonObject {
             put("total_matches", found.size)
             if (offset + page.size < found.size) put("next_offset", offset + page.size)
-            put("transactions", page.json(book))
+            if (awaiting == true) put("total_outstanding", "${book.outstanding(found, offsets).total.dec(book.home)} ${book.home}")
+            put("transactions", page.json(book, links(book)))
         }
     }
 
@@ -277,19 +299,48 @@ class Tools(private val repo: Repo, private val dbFile: File) {
 
     private suspend fun save(a: JsonObject, map: (JsonObject, Book) -> Draft): JsonObject {
         val book = repo.currentBook()
-        val drafts = a.items("transactions").mapIndexed { i, item ->
-            try { map(item, book) } catch (e: IllegalArgumentException) { throw IllegalArgumentException("transactions[$i]: ${e.message}. Nothing was saved.") }
+        val items = a.items("transactions")
+        val expenses = repo.txns(items.flatMap { it.reimburses().orEmpty().map { r -> r.expense } }.distinct().take(900)).associateBy { it.id }
+        val relinked = items.filter { "reimburses" in it }.mapNotNullTo(HashSet()) { it.long("id") }
+        val offsets = repo.offsets().first().filterTo(ArrayList()) { it.reimbursementId !in relinked }
+        val drafts = items.mapIndexed { i, item ->
+            try { map(item, book).let { d -> item.reimburses()?.let { link(d, i, it, expenses, offsets, book) } ?: d } } catch (e: IllegalArgumentException) { throw IllegalArgumentException("transactions[$i]: ${e.message}. Nothing was saved.") }
         }
         val ids = repo.save(drafts)
         val saved = repo.txns(ids).associateBy { it.id }
         val after = repo.currentBook()
         return buildJsonObject {
-            put("saved", ids.mapNotNull(saved::get).json(after))
+            put("saved", ids.mapNotNull(saved::get).json(after, links(after)))
             val touched = saved.values.flatMap { listOfNotNull(it.accountId, it.toAccountId) }.toSet()
             put("balances", buildJsonObject {
                 after.balances.filter { it.account.id in touched }.forEach { put(it.account.name, "${it.balance.dec(it.account.currency)} ${it.account.currency}") }
             })
         }
+    }
+
+    private class Reimburses(val expense: Long, val amount: BigDecimal?, val received: BigDecimal?)
+
+    private fun JsonObject.reimburses(): List<Reimburses>? = (this["reimburses"] as? JsonArray)?.map { e ->
+        val o = requireNotNull(e as? JsonObject) { "reimburses must be a list of objects" }
+        Reimburses(requireNotNull(o.long("expense")) { "reimburses: expense is required" }, o.dec("amount"), o.dec("received"))
+    }
+
+    /** Fills in the amounts left out, and adds the result to [offsets] for the items that follow. */
+    private fun link(d: Draft, index: Int, links: List<Reimburses>, expenses: Map<Long, Txn>, offsets: MutableList<Offset>, book: Book): Draft {
+        require(links.isEmpty() || d.txn.kind == Kind.REIMBURSEMENT) { "Only a reimbursement can have `reimburses`" }
+        val key = if (d.txn.id != 0L) d.txn.id else -1L - index
+        var left = d.txn.amount
+        val own = links.map { l ->
+            val e = requireNotNull(expenses[l.expense]) { "No transaction with id ${l.expense}" }
+            val o = book.offset(
+                d.txn, e, left, offsets.outstanding(e),
+                l.amount?.let { Money.toMinor(it, book.account(e.accountId)!!.currency) }, l.received?.let { Money.toMinor(it, book.account(d.txn.accountId)!!.currency) },
+            )
+            left -= o.received
+            offsets += o.copy(reimbursementId = key)
+            o
+        }
+        return Draft(d.txn, d.payee, own)
     }
 
     /** Applies the fields present in the JSON on top of [base]. */
@@ -306,9 +357,12 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         val categoryId = when {
             kind == Kind.TRANSFER -> null
             "category" in this -> str("category")?.ifBlank { null }?.let { book.findCategory(it, kind == Kind.INCOME).id }
-            else -> base.categoryId?.takeIf { kind == base.kind } ?: payee?.let { book.usualCategory(it, kind) }
+            else -> base.categoryId?.takeIf { (kind == Kind.INCOME) == (base.kind == Kind.INCOME) }
+                ?: (payee ?: book.payee(base.payeeId)?.name?.takeIf { kind != base.kind })?.let { book.usualCategory(it, kind) }
         }
-        val t = base.copy(kind = kind, date = date, accountId = account.id, categoryId = categoryId, note = str("note") ?: base.note)
+        val awaiting = bool("awaiting_reimbursement")
+        require(awaiting != true || kind == Kind.EXPENSE) { "Only an expense can be awaiting reimbursement" }
+        val t = base.copy(awaiting = awaiting ?: base.awaiting, kind = kind, date = date, accountId = account.id, categoryId = categoryId, note = str("note") ?: base.note)
 
         if (kind == Kind.TRANSFER) {
             require(str("currency")?.uppercase().let { it == null || it == account.currency }) { "A transfer's amount is in the source account's currency; use to_amount for the other side" }
@@ -342,7 +396,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         val found = repo.txns(ids)
         val missing = ids - found.map { it.id }.toSet()
         require(missing.isEmpty()) { "No transactions with ids $missing. Nothing was deleted." }
-        val json = found.json(repo.currentBook())
+        val json = repo.currentBook().let { found.json(it, links(it)) }
         repo.delete(ids)
         return buildJsonObject { put("deleted", json) }
     }
@@ -352,7 +406,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         val from = requireNotNull(a.date("from")) { "from is required" }
         val to = a.date("to") ?: LocalDate.now()
         val kind = a.str("type")?.let(::kind) ?: Kind.EXPENSE
-        require(kind != Kind.TRANSFER) { "type must be expense or income" }
+        require(kind == Kind.EXPENSE || kind == Kind.INCOME) { "type must be expense or income; reimbursements are part of expense" }
         val by: (Txn) -> String = when (val g = a.str("group_by") ?: "category") {
             "category" -> { t -> book.topOf(t.categoryId)?.name ?: "Uncategorised" }
             "subcategory" -> { t -> book.path(t.categoryId) ?: "Uncategorised" }
@@ -361,16 +415,22 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             "account" -> { t -> book.account(t.accountId)!!.name }
             else -> throw IllegalArgumentException("Unknown group_by $g")
         }
-        val txns = repo.between(from, to).first().filter { it.kind == kind }
-        val total = Sum.of(txns, book::homeAmount)
-        val groups = txns.groupBy(by).map { (k, v) -> Triple(k, Sum.of(v, book::homeAmount), v.size) }
+        val txns = repo.between(from, to).first()
+        val items = if (kind == Kind.EXPENSE) book.spending(txns, repo.offsets().first())
+        else txns.filter { it.kind == kind }.map { Spending(it, book.homeAmount(it), 0) }
+        val total = SpendingSum.of(items)
+        val groups = items.groupBy { by(it.txn) }.map { (k, v) -> Triple(k, SpendingSum.of(v), v.size) }
+        fun JsonObjectBuilder.put(s: SpendingSum) {
+            put("total", s.net.dec(book.home))
+            if (kind == Kind.EXPENSE) { put("gross", s.gross.dec(book.home)); put("reimbursed", s.reimbursed.dec(book.home)) }
+        }
         return buildJsonObject {
             put("from", from.toString()); put("to", to.toString()); put("currency", book.home)
-            put("total", total.total.dec(book.home))
+            put(total)
             if (total.unconverted > 0) put("left_out_for_lack_of_exchange_rate", total.unconverted)
             putJsonArray("groups") {
-                (if (a.str("group_by") == "month") groups.sortedBy { it.first } else groups.sortedByDescending { it.second.total }).forEach { (k, sum, n) ->
-                    addJsonObject { put("name", k); put("total", sum.total.dec(book.home)); put("count", n) }
+                (if (a.str("group_by") == "month") groups.sortedBy { it.first } else groups.sortedByDescending { it.second.net }).forEach { (k, sum, n) ->
+                    addJsonObject { put("name", k); put(sum); put("count", n) }
                 }
             }
         }
@@ -419,15 +479,16 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         val apply = a.bool("apply") ?: false
         val result = repo.importStatement(account.id, rows, a.date("closing_date"), apply)
         val after = repo.currentBook()
+        val links = links(after)
         return buildJsonObject {
             put("applied", apply)
             RowStatus.entries.forEach { s -> put(s.name.lowercase(), result.rows.count { it.status == s }) }
             put("app_balance", result.balance.dec(account.currency))
             a.dec("closing_balance")?.let { put("bank_minus_app", (Money.toMinor(it, account.currency) - result.balance).dec(account.currency)) }
             putJsonArray("rows") {
-                result.rows.forEachIndexed { i, p -> if (p.status != RowStatus.ALREADY_IMPORTED) add(p.json(i, result.ids[i], after)) }
+                result.rows.forEachIndexed { i, p -> if (p.status != RowStatus.ALREADY_IMPORTED) add(p.json(i, result.ids[i], after, links)) }
             }
-            put("in_app_but_not_on_statement", result.missing.json(after))
+            put("in_app_but_not_on_statement", result.missing.json(after, links))
         }
     }
 
@@ -437,18 +498,21 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         val currency = str("original_currency")?.uppercase()?.takeIf { it != account.currency }
         require(currency == null || Money.isValid(currency)) { "Unknown currency $currency" }
         val decision = str("transaction")
+        val reimbursement = str("type")?.let { require(it == "reimbursement") { "type can only be reimbursement; the sign of amount tells the rest" }; true } ?: false
+        require(!reimbursement || (amount > 0 && other == null)) { "A reimbursement is money in, and not from another account of the user" }
         return StatementRow(
             date = requireNotNull(date("date")) { "date is required" }, amount = amount, text = need("text"),
             origAmount = currency?.let { c -> Money.toMinor(requireNotNull(dec("original_amount")) { "original_amount is required with original_currency" }, c) },
             origCurrency = currency, payee = str("payee"),
-            categoryId = str("category")?.ifBlank { null }?.takeIf { other == null }?.let { book.findCategory(it, amount > 0).id },
+            categoryId = str("category")?.ifBlank { null }?.takeIf { other == null }?.let { book.findCategory(it, amount > 0 && !reimbursement).id },
+            reimbursement = reimbursement,
             otherAccountId = other?.id, otherAmount = other?.let { o -> dec("other_amount")?.let { Money.toMinor(it, o.currency) } },
             txnId = decision?.takeIf { it != "new" }?.let { requireNotNull(it.toLongOrNull()) { "transaction must be an id or \"new\"" } },
             isNew = decision == "new",
         )
     }
 
-    private fun RowPlan.json(index: Int, id: Long?, book: Book) = buildJsonObject {
+    private fun RowPlan.json(index: Int, id: Long?, book: Book, links: Links) = buildJsonObject {
         put("row", index); put("status", status.name.lowercase()); put("text", row.text)
         put("date", row.date.toString())
         draft?.let { d ->
@@ -465,7 +529,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             if (status == RowStatus.MATCHED && t.date != row.date) put("date_in_app", t.date.toString())
             if (status == RowStatus.MATCHED && t.note.isNotEmpty()) put("note", t.note)
         }
-        reason?.let { put("reason", it); put("candidates", candidates.json(book)) }
+        reason?.let { put("reason", it); put("candidates", candidates.json(book, links)) }
     }
 
     private suspend fun listPayees(a: JsonObject): JsonObject {
@@ -522,7 +586,22 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         return buildJsonObject { put("id", id); put("category", repo.currentBook().path(id)) }
     }
 
-    private fun List<Txn>.json(book: Book) = buildJsonArray {
+    private fun Book.outstanding(expenses: List<Txn>, offsets: List<Offset>): Sum =
+        Sum.of(expenses) { t -> account(t.accountId)?.let { convert(offsets.outstanding(t), it.currency, home, t.date) } }
+
+    /** Links between reimbursements and expenses, with the currency of each linked expense's account. */
+    private class Links(val offsets: List<Offset>, val currencies: Map<Long, String>)
+
+    private suspend fun links(book: Book): Links {
+        val offsets = repo.offsets().first()
+        val expenses = offsets.map { it.expenseId }.distinct().chunked(500).flatMap { repo.txns(it) }
+        return Links(offsets, expenses.associate { it.id to book.account(it.accountId)!!.currency })
+    }
+
+    private fun List<Txn>.json(book: Book, links: Links) = buildJsonArray {
+        val offsets = links.offsets
+        val byExpense = offsets.groupBy { it.expenseId }
+        val byReimbursement = offsets.groupBy { it.reimbursementId }
         forEach { t ->
             val currency = book.account(t.accountId)!!.currency
             addJsonObject {
@@ -536,13 +615,24 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                 book.account(t.toAccountId)?.let { put("to_account", it.name); put("to_amount", t.toAmount!!.dec(it.currency)); put("to_currency", it.currency) }
                 if (t.kind != Kind.TRANSFER) { put("payee", book.payee(t.payeeId)?.name); put("category", book.path(t.categoryId)) }
                 if (t.note.isNotEmpty()) put("note", t.note)
+                byExpense[t.id]?.let { list ->
+                    put("reimbursed", list.sumOf { it.amount }.dec(currency)); put("reimbursed_by", buildJsonArray { list.forEach { add(it.reimbursementId) } })
+                }
+                if (t.awaiting) { put("awaiting_reimbursement", true); put("outstanding", offsets.outstanding(t).dec(currency)) }
+                if (t.kind == Kind.REIMBURSEMENT) {
+                    val list = byReimbursement[t.id].orEmpty()
+                    putJsonArray("reimburses") {
+                        list.forEach { o -> addJsonObject { put("expense", o.expenseId); put("amount", o.amount.dec(links.currencies[o.expenseId] ?: currency)); put("received", o.received.dec(currency)) } }
+                    }
+                    put("unlinked_amount", (t.amount - list.sumOf { it.received }).dec(currency))
+                }
             }
         }
     }
 
     private companion object {
         const val TXN_FIELDS = """
-            "type":{"type":"string","enum":["expense","income","transfer"],"description":"Default expense"},
+            "type":{"type":"string","enum":["expense","income","transfer","reimbursement"],"description":"Default expense. reimbursement: money that came back for something spent; it has an expense category and reduces spending"},
             "amount":{"type":["string","number"],"description":"Positive decimal, e.g. \"12.50\", in `currency`"},
             "currency":{"type":"string","description":"ISO 4217 code of the purchase; default the account's currency. Converted automatically if different"},
             "account_amount":{"type":["string","number"],"description":"Amount actually charged in the account's currency, if known, when `currency` differs"},
@@ -552,12 +642,18 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             "category":{"type":"string","description":"\"Food\", \"Food/Groceries\", \"Groceries\" or an id. If omitted, the one last used with the payee"},
             "to_account":{"type":"string","description":"Transfers only: destination account"},
             "to_amount":{"type":["string","number"],"description":"Transfers between currencies: amount received; default converted automatically"},
-            "note":{"type":"string","description":"Anything worth adding, such as what was bought"}"""
+            "note":{"type":"string","description":"Anything worth adding, such as what was bought"},
+            "awaiting_reimbursement":{"type":"boolean","description":"Expenses only: someone will pay this back. What isn't paid back stays outstanding until this is set to false"},
+            "reimburses":{"type":"array","description":"Reimbursements only: the expenses this money is for. Replaces the current list; [] unlinks all. Whatever isn't linked reduces the reimbursement's own category in the month received","items":{"type":"object","properties":{
+                "expense":{"type":"integer","description":"Transaction id"},
+                "amount":{"type":["string","number"],"description":"What this takes off the expense, in the currency of the expense's account; default as much as possible"},
+                "received":{"type":["string","number"],"description":"Only if the money came into an account in another currency: the part of it used for this expense, in that currency"}},
+                "required":["expense"],"additionalProperties":false}}"""
     }
 }
 
 private fun kind(s: String): Kind = Kind.entries.find { it.name.equals(s, ignoreCase = true) }
-    ?: throw IllegalArgumentException("Unknown type $s; use expense, income or transfer")
+    ?: throw IllegalArgumentException("Unknown type $s; use expense, income, transfer or reimbursement")
 
 private fun Book.findAccount(ref: String): Account = accounts.find { it.name.equals(ref.trim(), ignoreCase = true) }
     ?: ref.toLongOrNull()?.let(::account)

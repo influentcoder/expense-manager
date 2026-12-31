@@ -37,8 +37,10 @@ import com.influentcoder.expenses.R
 import com.influentcoder.expenses.data.Book
 import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.Money
+import com.influentcoder.expenses.data.SpendingSum
 import com.influentcoder.expenses.data.Sum
 import com.influentcoder.expenses.data.Txn
+import com.influentcoder.expenses.data.spending
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.flow.map
@@ -46,7 +48,7 @@ import kotlinx.coroutines.flow.map
 private val monthFormat = DateTimeFormatter.ofPattern("MMMM yyyy")
 
 /** One bar of the breakdown; a null [id] stands for uncategorised. */
-private class Slice(val id: Long?, val emoji: String, val name: String, val sum: Sum)
+private class Slice(val id: Long?, val emoji: String, val name: String, val net: Long)
 
 @Composable
 fun ActivityScreen(vm: MainViewModel, book: Book) {
@@ -55,18 +57,25 @@ fun ActivityScreen(vm: MainViewModel, book: Book) {
     var expanded by remember { mutableStateOf(false) }
     val loaded by remember(month) { vm.repo.between(month.atDay(1), month.atEndOfMonth()) }.collectAsStateWithLifecycle(null)
     val confirmed by remember(month) { vm.repo.onStatement(month.atDay(1), month.atEndOfMonth()).map { it.toSet() } }.collectAsStateWithLifecycle(emptySet())
+    val offsets by remember { vm.repo.offsets() }.collectAsStateWithLifecycle(emptyList())
+    val awaiting by remember { vm.repo.awaiting() }.collectAsStateWithLifecycle(emptyList())
+    val paidBack = remember(offsets) { offsets.groupBy { it.expenseId }.mapValues { (_, v) -> v.sumOf { it.amount } } }
+    var showAwaiting by remember { mutableStateOf(false) }
+    if (showAwaiting) return AwaitingScreen(vm, awaiting, offsets, book) { showAwaiting = false }
     val txns = loaded ?: return Column { MonthHeader(month) { month = it } }
 
-    val spent = remember(txns, book) { Sum.of(txns.filter { it.kind == Kind.EXPENSE }, book::homeAmount) }
+    val spending = remember(txns, book, offsets) { book.spending(txns, offsets) }
+    val spent = remember(spending) { SpendingSum.of(spending) }
     val income = remember(txns, book) { Sum.of(txns.filter { it.kind == Kind.INCOME }, book::homeAmount) }
-    val slices = remember(txns, book) {
-        txns.filter { it.kind == Kind.EXPENSE }.groupBy { book.topOf(it.categoryId) }
-            .map { (c, v) -> Slice(c?.id, c?.emoji ?: "❔", c?.name ?: "Uncategorised", Sum.of(v, book::homeAmount)) }
-            .sortedByDescending { it.sum.total }
+    val slices = remember(spending) {
+        spending.groupBy { book.topOf(it.txn.categoryId) }
+            .map { (c, v) -> Slice(c?.id, c?.emoji ?: "❔", c?.name ?: "Uncategorised", SpendingSum.of(v).net) }
+            .sortedByDescending { it.net }
     }
-    val days = remember(txns, book, filter) {
+    val days = remember(spending, filter) {
         val f = filter
-        txns.filter { f == null || (it.kind == Kind.EXPENSE && book.topOf(it.categoryId)?.id == f.id) }.groupBy { it.date }.toList()
+        val shown = if (f == null) txns else spending.map { it.txn }.filter { book.topOf(it.categoryId)?.id == f.id }
+        shown.groupBy { it.date }.toList()
     }
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
@@ -74,8 +83,12 @@ fun ActivityScreen(vm: MainViewModel, book: Book) {
         item(key = "totals") {
             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp), Arrangement.SpaceBetween, Alignment.Bottom) {
                 Column {
-                    Text("Spent", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
-                    Text(Money.format(spent.total, book.home), style = MaterialTheme.typography.headlineMedium)
+                    Text(if (spent.reimbursed != 0L) "Spent, net" else "Spent", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
+                    Text(Money.format(spent.net, book.home), style = MaterialTheme.typography.headlineMedium)
+                    if (spent.reimbursed != 0L) Text(
+                        "${Money.format(spent.gross, book.home)} gross · ${Money.format(spent.reimbursed, book.home)} reimbursed",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                    )
                     MissingRates(Sum(0, spent.unconverted + income.unconverted))
                 }
                 if (income.total > 0) Column(horizontalAlignment = Alignment.End) {
@@ -84,8 +97,9 @@ fun ActivityScreen(vm: MainViewModel, book: Book) {
                 }
             }
         }
+        if (awaiting.isNotEmpty()) item(key = "awaiting") { AwaitingRow(awaiting, offsets, book) { showAwaiting = true } }
         items(if (expanded) slices else slices.take(4), key = { "slice ${it.id}" }, contentType = { "slice" }) { s ->
-            SliceRow(s, spent.total, book.home, dimmed = filter != null && filter?.id != s.id) { filter = if (filter?.id == s.id && filter != null) null else s }
+            SliceRow(s, spent.net, book.home, dimmed = filter != null && filter?.id != s.id) { filter = if (filter?.id == s.id && filter != null) null else s }
         }
         if (slices.size > 4) item(key = "more") {
             TextButton({ expanded = !expanded }, Modifier.padding(horizontal = 8.dp)) { Text(if (expanded) "Show fewer" else "Show ${slices.size - 4} more") }
@@ -95,7 +109,7 @@ fun ActivityScreen(vm: MainViewModel, book: Book) {
         }
         days.forEach { (day, list) ->
             item(key = day.toString(), contentType = "day") { SectionLabel(dayLabel(day), Modifier.padding(start = 20.dp, top = 12.dp)) }
-            items(list, key = { it.id }, contentType = { "txn" }) { t -> TxnRow(t, book, t.id in confirmed) { vm.edit(t) } }
+            items(list, key = { it.id }, contentType = { "txn" }) { t -> TxnRow(t, book, t.id in confirmed, paidBack[t.id]) { vm.edit(t) } }
         }
     }
 }
@@ -118,10 +132,10 @@ private fun SliceRow(s: Slice, total: Long, currency: String, dimmed: Boolean, o
         Column(Modifier.weight(1f), Arrangement.spacedBy(4.dp)) {
             Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
                 Text(s.name, color = text, style = MaterialTheme.typography.bodyMedium)
-                Text(Money.format(s.sum.total, currency), color = text, style = MaterialTheme.typography.bodyMedium)
+                Text(Money.format(s.net, currency), color = text, style = MaterialTheme.typography.bodyMedium)
             }
             Box(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(colors.surfaceContainerHigh)) {
-                val share = if (total > 0) (s.sum.total.toFloat() / total).coerceIn(0f, 1f) else 0f
+                val share = if (total > 0) (s.net.toFloat() / total).coerceIn(0f, 1f) else 0f
                 Box(Modifier.fillMaxWidth(share).height(6.dp).clip(RoundedCornerShape(3.dp)).background(if (dimmed) colors.outlineVariant else colors.primary))
             }
         }
@@ -129,7 +143,7 @@ private fun SliceRow(s: Slice, total: Long, currency: String, dimmed: Boolean, o
 }
 
 @Composable
-private fun TxnRow(t: Txn, book: Book, confirmed: Boolean, onClick: () -> Unit) {
+fun TxnRow(t: Txn, book: Book, confirmed: Boolean, paidBack: Long?, onClick: () -> Unit) {
     val account = book.account(t.accountId) ?: return
     val category = book.category(t.categoryId)
     val to = book.account(t.toAccountId)
@@ -137,6 +151,7 @@ private fun TxnRow(t: Txn, book: Book, confirmed: Boolean, onClick: () -> Unit) 
     val payee = book.payee(t.payeeId)?.name
     val title = payee ?: t.note.ifEmpty { to?.let { "To ${it.name}" } ?: category?.name ?: "Uncategorised" }
     val detail = listOfNotNull(
+        "Money back".takeIf { t.kind == Kind.REIMBURSEMENT },
         category?.name?.takeIf { it != title },
         t.note.takeIf { payee != null && it.isNotEmpty() },
         if (to != null) "${account.name} → ${to.name}" else account.name,
@@ -149,9 +164,11 @@ private fun TxnRow(t: Txn, book: Book, confirmed: Boolean, onClick: () -> Unit) 
             Text(detail, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         }
         Column(Modifier.padding(start = 12.dp), horizontalAlignment = Alignment.End) {
-            val sign = if (t.kind == Kind.INCOME) "+" else ""
-            Text(sign + Money.format(t.amount, account.currency), style = MaterialTheme.typography.bodyLarge, color = if (t.kind == Kind.INCOME) colors.primary else colors.onSurface)
+            val moneyIn = t.kind == Kind.INCOME || t.kind == Kind.REIMBURSEMENT
+            val sign = if (moneyIn) "+" else ""
+            Text(sign + Money.format(t.amount, account.currency), style = MaterialTheme.typography.bodyLarge, color = if (moneyIn) colors.primary else colors.onSurface)
             t.origAmount?.let { Text(Money.format(it, t.origCurrency!!), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant) }
+            paidBack?.let { Text("${Money.format(it, account.currency)} back", style = MaterialTheme.typography.bodySmall, color = colors.primary) }
         }
     }
 }

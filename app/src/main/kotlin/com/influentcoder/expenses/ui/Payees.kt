@@ -55,7 +55,7 @@ fun PayeePicker(book: Book, current: String, kind: Kind, onDismiss: () -> Unit, 
         Column(Modifier.fillMaxHeight(0.9f).imePadding().padding(horizontal = 16.dp)) {
             OutlinedTextField(
                 text, { text = it.take(100) }, Modifier.fillMaxWidth().focusRequester(focus), singleLine = true,
-                label = { Text(if (kind == Kind.INCOME) "Who paid you?" else "Who did you pay?") },
+                label = { Text(if (kind == Kind.INCOME || kind == Kind.REIMBURSEMENT) "Who paid you?" else "Who did you pay?") },
                 keyboardOptions = KeyboardOptions(KeyboardCapitalization.Words, imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions { if (typed.isEmpty()) onDismiss() else onPick(exact?.payee?.name ?: typed) },
             )

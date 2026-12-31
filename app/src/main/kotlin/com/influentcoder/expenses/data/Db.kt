@@ -16,12 +16,13 @@ import androidx.room3.Upsert
 import androidx.sqlite.driver.AndroidSQLiteDriver
 import java.time.LocalDate
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 
 @Dao
 abstract class ExpenseDao {
     @Query(
         """SELECT a.*, a.opening
-             + COALESCE((SELECT SUM(CASE kind WHEN 'INCOME' THEN amount ELSE -amount END) FROM txn WHERE accountId = a.id), 0)
+             + COALESCE((SELECT SUM(CASE WHEN kind IN ('INCOME', 'REIMBURSEMENT') THEN amount ELSE -amount END) FROM txn WHERE accountId = a.id), 0)
              + COALESCE((SELECT SUM(toAmount) FROM txn WHERE toAccountId = a.id), 0) AS balance
            FROM account a ORDER BY a.id""",
     )
@@ -32,7 +33,7 @@ abstract class ExpenseDao {
 
     @Query(
         """SELECT p.*, (SELECT COUNT(*) FROM txn WHERE payeeId = p.id) AS uses,
-             (SELECT categoryId FROM txn WHERE payeeId = p.id AND kind = 'EXPENSE' AND categoryId IS NOT NULL
+             (SELECT categoryId FROM txn WHERE payeeId = p.id AND kind IN ('EXPENSE', 'REIMBURSEMENT') AND categoryId IS NOT NULL
               ORDER BY date DESC, id DESC LIMIT 1) AS expenseCategoryId,
              (SELECT categoryId FROM txn WHERE payeeId = p.id AND kind = 'INCOME' AND categoryId IS NOT NULL
               ORDER BY date DESC, id DESC LIMIT 1) AS incomeCategoryId
@@ -70,16 +71,45 @@ abstract class ExpenseDao {
     @Update abstract suspend fun update(p: Payee)
     @Insert(onConflict = OnConflictStrategy.REPLACE) abstract suspend fun putRates(r: List<Rate>)
 
-    /** Where [newPayees] has a name, creates that payee and uses it for the transaction at the same position. */
+    /**
+     * Saves transactions along with what comes with them, by position: the name of a payee to create, the expenses it
+     * reimburses (null leaves those as they are), and, if [lines] isn't empty, the statement row behind it.
+     */
     @Transaction
-    open suspend fun save(txns: List<Txn>, newPayees: List<String?>): List<Long> {
+    open suspend fun save(txns: List<Txn>, newPayees: List<String?>, offsets: List<List<Offset>?>, lines: List<BankLine>): List<Long> {
         val created = HashMap<String, Long>()
-        return upsert(
+        val ids = upsert(
             txns.zip(newPayees) { t, name ->
                 if (name == null) t else t.copy(payeeId = created.getOrPut(name.lowercase()) { insert(Payee(name = name)) })
             },
-        )
+        ).zip(txns) { id, t -> if (t.id != 0L) t.id else id }
+        offsets.forEachIndexed { i, list ->
+            if (list != null) {
+                deleteOffsets(ids[i])
+                insertOffsets(list.map { it.copy(reimbursementId = ids[i]) })
+            }
+        }
+        insert(lines.zip(ids) { l, id -> l.copy(txnId = id) })
+        return ids
     }
+
+    @Query("SELECT * FROM reimbursement")
+    abstract fun offsets(): Flow<List<Offset>>
+
+    @Query("DELETE FROM reimbursement WHERE reimbursementId = :id")
+    abstract suspend fun deleteOffsets(id: Long)
+
+    @Insert abstract suspend fun insertOffsets(offsets: List<Offset>)
+
+    @Query(
+        """SELECT * FROM txn t WHERE awaiting = 1 AND kind = 'EXPENSE'
+             AND amount > COALESCE((SELECT SUM(amount) FROM reimbursement WHERE expenseId = t.id), 0)
+           ORDER BY date DESC, id DESC""",
+    )
+    abstract fun awaiting(): Flow<List<Txn>>
+
+    @Query("SELECT * FROM txn WHERE kind = 'INCOME' AND categoryId = :category ORDER BY date DESC, id DESC")
+    abstract fun income(category: Long): Flow<List<Txn>>
 
     @Query("SELECT * FROM bank_line WHERE accountId = :account")
     abstract suspend fun bankLines(account: Long): List<BankLine>
@@ -91,14 +121,6 @@ abstract class ExpenseDao {
     abstract fun onStatement(from: LocalDate, to: LocalDate): Flow<List<Long>>
 
     @Insert abstract suspend fun insert(lines: List<BankLine>)
-
-    /** Like [save], also recording the statement row behind each transaction. */
-    @Transaction
-    open suspend fun save(txns: List<Txn>, newPayees: List<String?>, lines: List<BankLine>): List<Long> {
-        val ids = save(txns, newPayees).zip(txns) { id, t -> if (t.id != 0L) t.id else id }
-        insert(lines.zip(ids) { l, id -> l.copy(txnId = id) })
-        return ids
-    }
 
     @Query("UPDATE txn SET payeeId = :to WHERE payeeId = :from")
     abstract suspend fun movePayee(from: Long, to: Long)
@@ -125,6 +147,24 @@ abstract class ExpenseDao {
     @Query("DELETE FROM txn WHERE id IN (:ids)")
     abstract suspend fun deleteTxns(ids: List<Long>)
 
+    @Query("SELECT * FROM bank_line WHERE txnId IN (:ids)")
+    abstract suspend fun bankLinesOf(ids: List<Long>): List<BankLine>
+
+    @Transaction
+    open suspend fun delete(ids: List<Long>): Deleted {
+        val gone = ids.toSet()
+        val deleted = Deleted(txns(ids), bankLinesOf(ids), offsets().first().filter { it.reimbursementId in gone || it.expenseId in gone })
+        deleteTxns(ids)
+        return deleted
+    }
+
+    @Transaction
+    open suspend fun restore(d: Deleted) {
+        upsert(d.txns)
+        insert(d.lines)
+        insertOffsets(d.offsets)
+    }
+
     @Transaction
     open suspend fun seed(accounts: List<Account>, categories: List<Pair<Category, List<Category>>>) {
         if (accountCount() > 0) return
@@ -136,12 +176,15 @@ abstract class ExpenseDao {
     }
 }
 
+/** Deleted transactions and what went with them, to be able to undo it. */
+class Deleted(val txns: List<Txn>, val lines: List<BankLine>, val offsets: List<Offset>)
+
 class PayeeOnStatement(val text: String, val payeeId: Long)
 
 @Database(
-    entities = [Account::class, Category::class, Payee::class, Txn::class, BankLine::class, Rate::class],
-    version = 3,
-    autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3)],
+    entities = [Account::class, Category::class, Payee::class, Txn::class, BankLine::class, Offset::class, Rate::class],
+    version = 4,
+    autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3), AutoMigration(from = 3, to = 4)],
 )
 @ColumnTypeConverters(Converters::class)
 abstract class ExpenseDb : RoomDatabase() {

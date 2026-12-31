@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -23,6 +24,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -85,6 +87,7 @@ fun EntryScreen(vm: MainViewModel, entry: Entry, book: Book) {
     val isNew = entry.original == null
     var openCategory by remember(entry, entry.kind) { mutableStateOf<Long?>(null) }
     BackHandler(openCategory != null) { openCategory = null }
+    StoredLinks(vm, entry)
 
     fun pick(id: Long) {
         openCategory = null
@@ -94,12 +97,13 @@ fun EntryScreen(vm: MainViewModel, entry: Entry, book: Book) {
 
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (!isNew) IconButton(vm::closeEditor) { Icon(painterResource(R.drawable.ic_close), "Close") }
+            if (vm.edited === entry) IconButton(vm::closeEditor) { Icon(painterResource(R.drawable.ic_close), "Close") }
             KindSelector(entry, book, Modifier.weight(1f))
-            if (!isNew) IconButton({ vm.delete(entry.original) }) { Icon(painterResource(R.drawable.ic_delete), "Delete") }
+            if (entry.original != null) IconButton({ vm.delete(entry.original) }) { Icon(painterResource(R.drawable.ic_delete), "Delete") }
         }
         Amounts(entry, book)
-        Details(entry, book)
+        Details(vm, entry, book)
+        PaidBack(vm, entry, book)
         // At the bottom, next to the keypad, to stay within reach of a thumb.
         Box(Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp), Alignment.BottomStart) {
             if (entry.kind == Kind.TRANSFER) TransferAccounts(entry, book)
@@ -107,6 +111,13 @@ fun EntryScreen(vm: MainViewModel, entry: Entry, book: Book) {
         }
         Keypad(entry, book, onSave = { vm.save(entry, book) })
     }
+}
+
+private fun label(k: Kind) = when (k) {
+    Kind.EXPENSE -> "Expense"
+    Kind.INCOME -> "Income"
+    Kind.TRANSFER -> "Transfer"
+    Kind.REIMBURSEMENT -> "Money back"
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -117,7 +128,8 @@ private fun KindSelector(entry: Entry, book: Book, modifier: Modifier) {
             SegmentedButton(
                 selected = entry.kind == k, onClick = { entry.changeKind(k, book) },
                 shape = SegmentedButtonDefaults.itemShape(i, Kind.entries.size), icon = {},
-            ) { Text(k.name.lowercase().replaceFirstChar(Char::uppercase)) }
+                contentPadding = PaddingValues(horizontal = 6.dp),
+            ) { Text(label(k), maxLines = 1, softWrap = false, autoSize = TextAutoSize.StepBased(8.sp, 14.sp, 0.5.sp)) }
         }
     }
 }
@@ -157,16 +169,18 @@ private fun AmountText(text: String, size: Int, active: Boolean, onClick: () -> 
 private fun localized(s: String) = s.replace('.', DecimalFormatSymbols.getInstance().decimalSeparator)
 
 @Composable
-private fun Details(entry: Entry, book: Book) {
+private fun Details(vm: MainViewModel, entry: Entry, book: Book) {
     var editingNote by remember { mutableStateOf(false) }
     var choosingPayee by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
+        if (entry.kind == Kind.REIMBURSEMENT) LinksChip(vm, entry, book)
         if (entry.kind != Kind.TRANSFER) {
             AssistChip({ choosingPayee = true }, { Text(entry.payee.ifEmpty { "Payee" }, maxLines = 1, overflow = TextOverflow.Ellipsis) })
             AccountChip(entry, book)
         }
         DateChip(entry)
-        AssistChip({ editingNote = true }, { Text(entry.note.ifEmpty { "Add note" }, maxLines = 1, overflow = TextOverflow.Ellipsis) })
+        AssistChip({ editingNote = true }, { Text(entry.note.ifEmpty { "Note" }, maxLines = 1, overflow = TextOverflow.Ellipsis) })
+        if (entry.kind == Kind.EXPENSE && entry.original == null) AwaitingChip(entry)
     }
     if (choosingPayee) PayeePicker(book, entry.payee, entry.kind, { choosingPayee = false }) { entry.changePayee(it, book); choosingPayee = false }
     if (editingNote) NoteDialog(entry.note, onDismiss = { editingNote = false }) { entry.note = it; editingNote = false }

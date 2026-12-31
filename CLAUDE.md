@@ -5,6 +5,8 @@ Single-module Android app: Kotlin, Compose, Room 3, no DI framework or navigatio
 - `data/`: `Repo` is the only way to read or write the ledger, and holds the validation rules. The UI and the MCP
   tools both go through it, so put new rules there. `Book` is an immutable snapshot of accounts, categories and rates.
 - `data/Statement.kt`: decides what each row of a bank statement is. `BankLine` records imported rows; payees are learned from it.
+- `data/Reimbursements.kt`: the only definition of spending (gross, reimbursed, net). `Offset` links money back to expenses; it counts
+  on the expense's date.
 - `mcp/`: `HttpServer` (loopback HTTP) → `McpHandler` (protocol) → `Tools` (what the AI can do); `McpService` hosts them.
 - `ui/`: `Entry` is the state of the add/edit form.
 

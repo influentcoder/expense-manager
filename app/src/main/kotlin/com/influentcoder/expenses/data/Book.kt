@@ -30,7 +30,7 @@ class Book(
     /** The category last used with this payee, if it is still in use. */
     fun usualCategory(payee: String, kind: Kind): Long? = payee(payee)?.let {
         when (kind) {
-            Kind.EXPENSE -> it.expenseCategoryId
+            Kind.EXPENSE, Kind.REIMBURSEMENT -> it.expenseCategoryId
             Kind.INCOME -> it.incomeCategoryId
             Kind.TRANSFER -> null
         }

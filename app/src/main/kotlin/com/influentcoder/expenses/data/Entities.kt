@@ -9,7 +9,8 @@ import androidx.room3.PrimaryKey
 import androidx.room3.ColumnTypeConverter
 import java.time.LocalDate
 
-enum class Kind { EXPENSE, INCOME, TRANSFER }
+/** A reimbursement is money that comes back for something spent: it has an expense category and reduces spending. */
+enum class Kind { EXPENSE, INCOME, TRANSFER, REIMBURSEMENT }
 
 @Entity(tableName = "account")
 data class Account(
@@ -77,14 +78,38 @@ data class Txn(
     /** True when created by an AI tool. */
     @ColumnInfo(defaultValue = "0") val viaAi: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
+    /** Expenses only: someone is expected to pay this back. Stays set once they have. */
+    @ColumnInfo(defaultValue = "0") val awaiting: Boolean = false,
 ) {
     /** What this adds to the balance of an account, in its currency; null if it isn't involved. */
     fun effectOn(account: Long): Long? = when {
-        accountId == account -> if (kind == Kind.INCOME) amount else -amount
+        accountId == account -> when (kind) {
+            Kind.INCOME, Kind.REIMBURSEMENT -> amount
+            Kind.EXPENSE, Kind.TRANSFER -> -amount
+        }
         toAccountId == account -> toAmount
         else -> null
     }
 }
+
+/** The part of a reimbursement that pays back a given expense. */
+@Entity(
+    tableName = "reimbursement",
+    primaryKeys = ["reimbursementId", "expenseId"],
+    foreignKeys = [
+        ForeignKey(Txn::class, ["id"], ["reimbursementId"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(Txn::class, ["id"], ["expenseId"], onDelete = ForeignKey.CASCADE),
+    ],
+    indices = [Index("expenseId")],
+)
+data class Offset(
+    val reimbursementId: Long,
+    val expenseId: Long,
+    /** In the currency of the account the money came into. */
+    val received: Long,
+    /** What it takes off the expense, in the currency of the expense's account. The same as [received] if that is the same one. */
+    val amount: Long,
+)
 
 /**
  * A row of a bank statement, as printed, and the transaction it became. It keeps a statement from being imported twice,

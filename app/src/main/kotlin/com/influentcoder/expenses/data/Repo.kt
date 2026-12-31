@@ -14,8 +14,11 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** A transaction to save, with its payee by name: null leaves the transaction's payee as it is, empty means none. */
-class Draft(val txn: Txn, val payee: String? = null)
+/**
+ * A transaction to save, with its payee by name: null leaves the transaction's payee as it is, empty means none.
+ * [offsets] are the expenses a reimbursement is for; null leaves them as they are.
+ */
+class Draft(val txn: Txn, val payee: String? = null, val offsets: List<Offset>? = null)
 
 /** The one place that reads and writes the ledger, shared by the UI and the AI tools. */
 class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope) {
@@ -39,10 +42,68 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
 
     /** Inserts or updates all or nothing, creating payees that don't exist yet. Returns the ids in order. */
     suspend fun save(drafts: List<Draft>): List<Long> = writing.withLock {
-        val (txns, newPayees) = resolve(drafts, currentBook())
-        val ids = dao.save(txns, newPayees)
-        txns.mapIndexed { i, t -> if (t.id != 0L) t.id else ids[i] }
+        val c = prepare(drafts, currentBook())
+        dao.save(c.txns, c.newPayees, c.offsets, emptyList())
     }
+
+    private class Changes(val txns: List<Txn>, val newPayees: List<String?>, val offsets: List<List<Offset>?>)
+
+    /** Checks the drafts, together with what they are linked to. */
+    private suspend fun prepare(drafts: List<Draft>, book: Book): Changes {
+        val (txns, newPayees) = resolve(drafts, book)
+        val given = drafts.map { it.offsets }
+        val stored = dao.offsets().first()
+        if (stored.isEmpty() && given.all { it.isNullOrEmpty() }) return Changes(txns, newPayees, given)
+
+        val keys = txns.mapIndexed { i, t -> if (t.id != 0L) t.id else -1L - i } // New ones have no id yet.
+        val relinked = keys.filterIndexedTo(HashSet()) { i, _ -> given[i] != null }
+        val after = stored.filter { it.reimbursementId !in relinked } + given.flatMapIndexed { i, list -> list.orEmpty().map { it.copy(reimbursementId = keys[i]) } }
+        val touched = keys.toSet() + given.flatMap { list -> list.orEmpty().map { it.expenseId } }
+        val relevant = after.filter { it.reimbursementId in touched || it.expenseId in touched }
+        val old = find(relevant.flatMap { listOf(it.reimbursementId, it.expenseId) } + keys)
+        val new = old + keys.zip(txns)
+        relevant.filter { it.reimbursementId !in relinked }.flatMap { listOf(it.reimbursementId, it.expenseId) }.forEach { id ->
+            require(book.account(old[id]?.accountId)?.currency == book.account(new[id]?.accountId)?.currency) {
+                "Transaction $id is linked to a reimbursement; unlink it before moving it to an account in another currency"
+            }
+        }
+        check(relevant, new, book)
+        val categorised = txns.mapIndexed { i, t ->
+            if (t.kind == Kind.REIMBURSEMENT && t.categoryId == null) t.copy(categoryId = given[i]?.firstOrNull()?.let { new[it.expenseId]?.categoryId }) else t
+        }
+        return Changes(categorised, newPayees, given)
+    }
+
+    private suspend fun find(ids: List<Long>): Map<Long, Txn> = ids.filter { it > 0 }.distinct().chunked(500).flatMap { dao.txns(it) }.associateBy { it.id }
+
+    /** Neither side of a link can give more than it has. */
+    private fun check(offsets: List<Offset>, txns: Map<Long, Txn>, book: Book) {
+        fun currency(t: Txn) = book.account(t.accountId)!!.currency
+        fun money(minor: Long, t: Txn) = "${Money.toDecimal(minor, currency(t)).toPlainString()} ${currency(t)}"
+        offsets.groupBy { it.expenseId }.forEach { (id, list) ->
+            val e = requireNotNull(txns[id]) { "No transaction with id $id" }
+            require(e.kind == Kind.EXPENSE) { "Transaction $id has a reimbursement linked to it, which only an expense can have" }
+            require(list.distinctBy { it.reimbursementId }.size == list.size) { "Expense $id is linked twice to the same reimbursement" }
+            require(list.all { it.amount > 0 && it.received > 0 }) { "Nothing would be reimbursed on expense $id: it is paid back in full already, or nothing is left of the money received" }
+            val total = list.sumOf { it.amount }
+            require(total <= e.amount) { "Expense $id is ${money(e.amount, e)}, less than the ${money(total, e)} reimbursed" }
+        }
+        offsets.groupBy { it.reimbursementId }.forEach { (id, list) ->
+            val r = txns.getValue(id)
+            require(r.kind == Kind.REIMBURSEMENT) { "Only a reimbursement can be linked to expenses; unlink them before changing its type" }
+            list.forEach { o -> require(o.amount == o.received || currency(r) != currency(txns.getValue(o.expenseId))) { "The amount received and the amount reimbursed differ, but the currency is the same" } }
+            val total = list.sumOf { it.received }
+            require(total <= r.amount) { "The reimbursement is ${money(r.amount, r)}, less than the ${money(total, r)} linked to expenses" }
+        }
+    }
+
+    /** Which expenses were paid back by what, for all time. */
+    fun offsets(): Flow<List<Offset>> = dao.offsets()
+
+    /** Expenses marked as awaiting reimbursement that aren't paid back in full. */
+    fun awaiting(): Flow<List<Txn>> = dao.awaiting()
+
+    fun income(category: Long): Flow<List<Txn>> = dao.income(category)
 
     /** Checks the drafts and finds their payees, returning the names of those to create by position. */
     private fun resolve(drafts: List<Draft>, book: Book): Pair<List<Txn>, List<String?>> {
@@ -75,12 +136,15 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         val all = dao.between(LocalDate.of(1, 1, 1), LocalDate.of(9999, 12, 31)).first()
         val lines = dao.bankLines(accountId)
         val learned = dao.payeesOnStatements().associate { StatementMatcher.key(it.text) to it.payeeId }
-        val plans = StatementMatcher(book, account, all, lines, learned).plan(rows)
+        val offsets = dao.offsets().first()
+        val tied = offsets.groupBy({ it.expenseId }, { it.amount }).mapValues { it.value.sum() } + offsets.groupBy({ it.reimbursementId }, { it.received }).mapValues { it.value.sum() }
+        val plans = StatementMatcher(book, account, all, lines, learned, tied).plan(rows)
 
         val changed = plans.indices.filter { plans[it].draft != null }
-        val (txns, newPayees) = resolve(changed.map { plans[it].draft!! }, book)
+        val changes = prepare(changed.map { plans[it].draft!! }, book)
+        val txns = changes.txns
         val newLines = changed.map { BankLine(accountId = accountId, txnId = 0, date = rows[it].date, amount = rows[it].amount, text = rows[it].text.trim()) }
-        val ids = if (apply && txns.isNotEmpty()) changed.zip(dao.save(txns, newPayees, newLines)).toMap() else emptyMap()
+        val ids = if (apply && txns.isNotEmpty()) changed.zip(dao.save(txns, changes.newPayees, changes.offsets, newLines)).toMap() else emptyMap()
 
         // The bank's dates count here, so that a purchase near the end of the period falls on the same side for both.
         val end = closing ?: rows.maxOf { it.date }
@@ -95,7 +159,18 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
 
     suspend fun save(d: Draft): Long = save(listOf(d)).single()
     suspend fun save(t: Txn): Long = save(Draft(t))
-    suspend fun delete(ids: List<Long>) = dao.deleteTxns(ids)
+
+    /** Deletes transactions; what they were linked to stays. */
+    suspend fun delete(ids: List<Long>): Deleted = writing.withLock { dao.delete(ids) }
+
+    suspend fun restore(d: Deleted): Unit = writing.withLock {
+        val book = currentBook()
+        val back = d.txns.map { validate(it, book) }
+        val known = find(d.offsets.flatMap { listOf(it.reimbursementId, it.expenseId) }) + back.associateBy { it.id }
+        val offsets = d.offsets.filter { it.reimbursementId in known && it.expenseId in known }
+        check((dao.offsets().first() + offsets).filter { it.reimbursementId in known && it.expenseId in known }, known, book)
+        dao.restore(Deleted(back, d.lines, offsets))
+    }
 
     /** Renames a payee. Given the name of another one, merges into that instead. Returns the id that remains. */
     suspend fun renamePayee(id: Long, newName: String): Long = writing.withLock {
@@ -166,7 +241,7 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
             require(to.id != account.id) { "A transfer needs two different accounts" }
             val toAmount = if (to.currency == account.currency) t.amount else t.toAmount
             require(toAmount != null && toAmount > 0) { "A transfer between currencies needs the amount received" }
-            return t.copy(toAmount = toAmount, categoryId = null, payeeId = null, origAmount = null, origCurrency = null, note = t.note.trim())
+            return t.copy(toAmount = toAmount, categoryId = null, payeeId = null, awaiting = false, origAmount = null, origCurrency = null, note = t.note.trim())
         }
         t.categoryId?.let {
             val c = requireNotNull(book.category(it)) { "No category with id $it" }
@@ -176,7 +251,7 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         val foreign = t.origCurrency != null && t.origCurrency != account.currency
         require(!foreign || (Money.isValid(t.origCurrency) && (t.origAmount ?: 0) > 0)) { "Invalid original amount" }
         return t.copy(
-            toAccountId = null, toAmount = null, note = t.note.trim(),
+            toAccountId = null, toAmount = null, note = t.note.trim(), awaiting = t.awaiting && t.kind == Kind.EXPENSE,
             origAmount = t.origAmount.takeIf { foreign }, origCurrency = t.origCurrency.takeIf { foreign },
         )
     }

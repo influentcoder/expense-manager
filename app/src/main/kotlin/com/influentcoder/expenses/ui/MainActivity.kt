@@ -97,12 +97,19 @@ class MainViewModel(val repo: Repo) : ViewModel() {
     fun edit(t: Txn) { edited = Entry(t) }
     fun closeEditor() { edited = null }
 
+    /** Opens the form for money that came back for [expense]. */
+    fun recordPaidBack(expense: Txn, outstanding: Long, book: Book) { edited = Entry.paidBack(expense, outstanding, book, expense.accountId) }
+
     fun save(entry: Entry, book: Book) {
-        val draft = entry.toDraft(book) ?: return
+        val draft = try { entry.toDraft(book) } catch (e: IllegalArgumentException) {
+            launch { throw e }
+            null
+        } ?: return
+        val inEditor = entry === edited
         val t = draft.txn
         // The form is ready for the next entry at once; the write takes a few milliseconds behind it.
-        if (entry.original == null) this.draft = Entry(lastAccount = t.accountId) else edited = null
-        launch({ if (entry.original == null) this.draft = entry else edited = entry }) {
+        if (inEditor) edited = null else this.draft = Entry(lastAccount = t.accountId)
+        launch({ if (inEditor) edited = entry else this.draft = entry }) {
             val id = repo.save(draft)
             repo.prefs.lastAccount = t.accountId
             if (entry.original == null) {
@@ -117,8 +124,8 @@ class MainViewModel(val repo: Repo) : ViewModel() {
     fun delete(t: Txn) {
         edited = null
         launch {
-            repo.delete(listOf(t.id))
-            offerUndo("Deleted") { repo.save(t) }
+            val deleted = repo.delete(listOf(t.id))
+            offerUndo("Deleted") { repo.restore(deleted) }
         }
     }
 
@@ -131,7 +138,7 @@ class MainViewModel(val repo: Repo) : ViewModel() {
         }
     }
 
-    private suspend fun offerUndo(message: String, undo: suspend () -> Unit) {
+    suspend fun offerUndo(message: String, undo: suspend () -> Unit) {
         snackbar.currentSnackbarData?.dismiss()
         if (snackbar.showSnackbar(message, "Undo", duration = SnackbarDuration.Short) == SnackbarResult.ActionPerformed) undo()
     }
