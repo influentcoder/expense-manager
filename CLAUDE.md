@@ -13,6 +13,12 @@ Single-module Android app: Kotlin, Compose, Room 3, no DI framework or navigatio
   whether it matches is always worked out, never stored. An opening balance is the one at the start of `openingDate`.
 - `data/Rules.kt`: the only place that decides what a `Rule` matches and changes, for imports and for past transactions alike.
   `Txn.autoCategory` is true only for a category the app worked out; anything a person or an AI client chose is false, and no rule may change it.
+- `Txn.fee` (transfers only) is part of `amount`, so it never changes the balance of the source account; only the fee is spending, in the transfer's
+  `categoryId`. `Split`s are the parts of an expense in the currency of the purchase and always add up to `Txn.paid`; `Repo` keeps them so when an
+  amount changes. Anything that totals by category or person must use those of `Spending`, not of its `txn`.
+- `data/Trips.kt`: what a trip costs. `Trip` is a tag; its dates only decide the default for new entries.
+- `data/Recurring.kt`: finds subscriptions and price changes. They and `CardBill` (in `Ledger.kt`) are always worked out, never stored; `Prefs` only
+  holds what was dismissed or notified.
 - `Person` and `Card`: a null `personId` is the user ("Me"). A card only points to an account and has no balance; `Txn` keeps its own person,
   so changing a card's holder doesn't change the past. Store at most the last four digits, and never repeat a card number in an error.
 - `mcp/`: `HttpServer` (loopback HTTP) → `McpHandler` (protocol) → `Tools` (what the AI can do); `McpService` hosts them.

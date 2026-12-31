@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
@@ -22,19 +23,19 @@ import kotlinx.coroutines.withContext
 
 /**
  * A transaction to save, with its payee by name: null leaves the transaction's payee as it is, empty means none.
- * [offsets] are the expenses a reimbursement is for; null leaves them as they are.
+ * [offsets] are the expenses a reimbursement is for, and [splits] the parts of an expense; null leaves them as they are.
  */
-class Draft(val txn: Txn, val payee: String? = null, val offsets: List<Offset>? = null)
+class Draft(val txn: Txn, val payee: String? = null, val offsets: List<Offset>? = null, val splits: List<Split>? = null)
 
 /** The one place that reads and writes the ledger, shared by the UI and the AI tools. */
 class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope) {
     private val fresh: Flow<Book> = flow {
         dao.seed(Seed.accounts(prefs.home.value), Seed.categories)
-        class Others(val payees: List<PayeeInfo>, val people: List<Person>, val cards: List<Card>, val rules: List<Rule>)
-        val others = combine(dao.payees(), dao.people(), dao.cards(), dao.rules(), ::Others)
+        class Others(val payees: List<PayeeInfo>, val people: List<Person>, val cards: List<Card>, val rules: List<Rule>, val trips: List<Trip>)
+        val others = combine(dao.payees(), dao.people(), dao.cards(), dao.rules(), dao.trips(), ::Others)
         emitAll(
             combine(prefs.home, dao.accounts(), dao.categories(), dao.rates(), others) { home, accounts, categories, rates, o ->
-                Book(home, accounts, categories, rates, o.payees, o.people, o.cards, o.rules)
+                Book(home, accounts, categories, rates, o.payees, o.people, o.cards, o.rules, o.trips)
             },
         )
     }.flowOn(Dispatchers.Default)
@@ -55,18 +56,20 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
     /** Inserts or updates all or nothing, creating payees that don't exist yet. Returns the ids in order. */
     suspend fun save(drafts: List<Draft>): List<Long> = writing.withLock {
         val c = prepare(drafts, currentBook())
-        dao.save(c.txns, c.newPayees, c.offsets).ids
+        dao.save(c.txns, c.newPayees, c.offsets, c.splits).ids
     }
 
-    private class Changes(val txns: List<Txn>, val newPayees: List<String?>, val offsets: List<List<Offset>?>)
+    private class Changes(val txns: List<Txn>, val newPayees: List<String?>, val offsets: List<List<Offset>?>, val splits: List<List<Split>?>)
 
     /** Checks the drafts, together with what they are linked to. */
     private suspend fun prepare(drafts: List<Draft>, book: Book): Changes {
-        val (txns, newPayees) = resolve(drafts, book)
-        checkRefs(txns, book)
+        val (resolved, newPayees) = resolve(drafts, book)
+        checkRefs(resolved, book)
+        val fees = if (resolved.any { it.fee != null && it.categoryId == null }) resolved.lastOrNull { it.fee != null && it.categoryId != null }?.categoryId ?: dao.feeCategory() else null
+        val (txns, splits) = split(drafts, resolved.map { if (it.fee != null && it.categoryId == null) it.copy(categoryId = fees) else it }, book).unzip()
         val given = drafts.map { it.offsets }
         val stored = dao.offsets().first()
-        if (stored.isEmpty() && given.all { it.isNullOrEmpty() }) return Changes(txns, newPayees, given)
+        if (stored.isEmpty() && given.all { it.isNullOrEmpty() }) return Changes(txns, newPayees, given, splits)
 
         val keys = txns.mapIndexed { i, t -> if (t.id != 0L) t.id else -1L - i } // New ones have no id yet.
         val relinked = keys.filterIndexedTo(HashSet()) { i, _ -> given[i] != null }
@@ -84,7 +87,44 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         val categorised = txns.mapIndexed { i, t ->
             if (t.kind == Kind.REIMBURSEMENT && t.categoryId == null) t.copy(categoryId = given[i]?.firstOrNull()?.let { new[it.expenseId]?.categoryId }, autoCategory = true) else t
         }
-        return Changes(categorised, newPayees, given)
+        return Changes(categorised, newPayees, given, splits)
+    }
+
+    /**
+     * Checks the parts that were given. Those that are stored are kept in line with their transaction: they still add up
+     * when the amount changes, and follow it to another person if they were all for the same one.
+     */
+    private suspend fun split(drafts: List<Draft>, txns: List<Txn>, book: Book): List<Pair<Txn, List<Split>?>> {
+        val ids = txns.filter { it.id != 0L }.map { it.id }
+        val stored = ids.chunked(500).flatMap { dao.splitsOf(it) }.groupBy { it.txnId }
+        val old = if (stored.isEmpty()) emptyMap() else find(stored.keys.toList())
+        return txns.mapIndexed { i, t ->
+            val given = drafts[i].splits
+            val kept = stored[t.id]
+            if (given.isNullOrEmpty() && (kept == null || given != null || t.kind != Kind.EXPENSE)) return@mapIndexed t to if (kept == null) null else emptyList()
+            if (given != null) {
+                require(t.kind == Kind.EXPENSE) { "Only an expense can be split" }
+                require(given.size >= 2) { "A split needs at least two parts" }
+                require(given.all { it.amount > 0 }) { "Each part of a split must be greater than zero, and together they can't be more than the total" }
+                given.forEach { s ->
+                    require(s.personId == null || book.person(s.personId) != null) { "No person with id ${s.personId}" }
+                    s.categoryId?.let { c -> require(requireNotNull(book.category(c)) { "No category with id $c" }.let { !it.income }) { "${book.category(c)?.name} is an income category" } }
+                }
+                val sum = given.sumOf { it.amount }
+                require(sum == t.paid) {
+                    val currency = t.origCurrency ?: book.account(t.accountId)!!.currency
+                    "The parts add up to ${Money.toDecimal(sum, currency).toPlainString()}, not to the total of ${Money.toDecimal(t.paid, currency).toPlainString()} $currency"
+                }
+                return@mapIndexed t.copy(categoryId = given[0].categoryId, autoCategory = false) to given
+            }
+            val before = old.getValue(t.id)
+            val main = kept!![0].categoryId
+            require(t.categoryId == main || t.categoryId == null || t.categoryId == before.categoryId || t.autoCategory) { "Transaction ${t.id} is split, so change the category of its parts" }
+            val moved = before.personId != t.personId && kept.all { it.personId == before.personId }
+            val amounts = if (kept.sumOf { it.amount } == t.paid) kept.map { it.amount } else allocate(t.paid, kept.map { it.amount })
+            val parts = kept.zip(amounts) { s, amount -> s.copy(amount = amount, personId = if (moved) t.personId else s.personId) }.filter { it.amount > 0 }
+            t.copy(categoryId = main, autoCategory = false) to parts.takeIf { it.size >= 2 }.orEmpty()
+        }
     }
 
     private suspend fun checkRefs(txns: List<Txn>, book: Book) {
@@ -121,6 +161,39 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
             require(total <= r.amount) { "The reimbursement is ${money(r.amount, r)}, less than the ${money(total, r)} linked to expenses" }
         }
     }
+
+    /** The parts of every expense that is split. */
+    fun splits(): Flow<List<Split>> = dao.splits()
+
+    fun ofTrip(id: Long): Flow<List<Txn>> = dao.ofTrip(id)
+
+    suspend fun save(t: Trip): Long = writing.withLock {
+        val book = currentBook()
+        val trip = t.copy(name = t.name.trim().replace(Regex("\\s+"), " "))
+        require(trip.name.isNotEmpty()) { "Trip name is empty" }
+        require(trip.name.length <= 60) { "Trip name is too long" }
+        require(book.trips.none { it.id != t.id && it.name.equals(trip.name, true) }) { "A trip named ${trip.name} already exists" }
+        require((trip.startDate == null) == (trip.endDate == null)) { "Give both the first and the last day of a trip, or neither" }
+        require(trip.startDate == null || trip.startDate <= trip.endDate) { "The trip ends before it starts" }
+        if (t.id == 0L) return@withLock dao.insert(trip)
+        requireNotNull(book.trip(t.id)) { "No trip with id ${t.id}" }
+        dao.update(trip)
+        t.id
+    }
+
+    /** Its transactions stay, without the trip. */
+    suspend fun deleteTrip(id: Long): Unit = writing.withLock {
+        requireNotNull(currentBook().trip(id)) { "No trip with id $id" }
+        dao.deleteTrip(id)
+    }
+
+    /** What is charged regularly, by when it is next due. */
+    fun recurring(): Flow<List<Recurring>> = combine(dao.between(LocalDate.of(1, 1, 1), LocalDate.of(9999, 12, 31)), book.filterNotNull(), prefs.notRecurring.values) { txns, book, hidden ->
+        RecurringFinder.find(book, txns, LocalDate.now()).filter { it.key !in hidden }
+    }.flowOn(Dispatchers.Default)
+
+    /** Those with a new price that the user hasn't seen. */
+    fun newPrices(): Flow<List<Recurring>> = combine(recurring(), prefs.seenPrices.values) { all, seen -> all.filter { it.change != null && it.changeKey !in seen } }
 
     /** Which expenses were paid back by what, for all time. */
     fun offsets(): Flow<List<Offset>> = dao.offsets()
@@ -176,7 +249,7 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
             val r = rows[i]
             BankLine(accountId = accountId, txnId = 0, date = r.date, amount = r.amount, text = r.text.trim(), externalRef = r.externalRef, pending = r.pending, oldTxn = before[txns[n].id]?.let(Snapshot::of))
         }
-        val saved = if (apply && txns.isNotEmpty()) dao.save(txns, changes.newPayees, changes.offsets, newLines, ImportBatch(accountId = accountId)) else null
+        val saved = if (apply && txns.isNotEmpty()) dao.save(txns, changes.newPayees, changes.offsets, changes.splits, newLines, ImportBatch(accountId = accountId)) else null
 
         // The bank's dates count here, so that a purchase near the end of the period falls on the same side for both.
         val end = closing ?: rows.maxOf { it.date }
@@ -251,13 +324,13 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         val changes = if (past.isEmpty()) emptyList() else effect(r, new, book).changes.filter { it.old.id in past }
         val missing = past - changes.mapTo(HashSet()) { it.old.id }
         require(missing.isEmpty()) { "The rule doesn't change ${if (missing.size == 1) "transaction" else "transactions"} ${missing.take(20).joinToString()}; look at the preview again" }
-        val txns = prepare(changes.map { Draft(it.new) }, book).txns
-        val (id, payee) = dao.save(r, new, txns)
+        val prepared = prepare(changes.map { Draft(it.new) }, book)
+        val (id, payee) = dao.save(r, new, prepared.txns, prepared.splits)
         RuleSaved(id, book.rules.find { it.id == r.id }, changes.map { it.old }, payee)
     }
 
     /** Takes back a [save]. */
-    suspend fun undo(saved: RuleSaved): Unit = writing.withLock { dao.undo(saved, prepare(saved.before.map { Draft(it) }, currentBook()).txns) }
+    suspend fun undo(saved: RuleSaved): Unit = writing.withLock { prepare(saved.before.map { Draft(it) }, currentBook()).let { dao.undo(saved, it.txns, it.splits) } }
 
     suspend fun deleteRule(id: Long): Rule = writing.withLock {
         val rule = requireNotNull(currentBook().rules.find { it.id == id }) { "No rule with id $id" }
@@ -303,6 +376,13 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         if (ids.isEmpty()) flowOf(emptyMap()) else combine(ids.map(::checks)) { lists -> lists.mapNotNull { it.firstOrNull() }.associateBy { it.checkpoint.accountId } }
     }
 
+    /** The latest statement of each credit card. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun bills(): Flow<Map<Long, CardBill>> = dao.accounts().map { all -> all.filter { it.account.statementDay != null }.map { it.account.id } }.distinctUntilChanged().flatMapLatest { ids ->
+        if (ids.isEmpty()) flowOf(emptyMap())
+        else combine(combine(ids.map(::ledger)) { it.toList() }, dao.checkpoints()) { ledgers, checks -> ledgers.mapNotNull { l -> l.bill(checks, LocalDate.now())?.let { l.account.id to it } }.toMap() }
+    }
+
     /** Records what the bank says; one per account and day, so that a second one corrects the first. */
     suspend fun record(c: Checkpoint): Unit = writing.withLock {
         requireNotNull(currentBook().account(c.accountId)) { "No account with id ${c.accountId}" }
@@ -327,7 +407,7 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         }
         val now = find(lines.map { it.txnId })
         val (created, matched) = lines.partition { it.oldTxn == null }
-        val linked = dao.offsets().first().flatMapTo(HashSet()) { listOf(it.reimbursementId, it.expenseId) }
+        val linked = dao.offsets().first().flatMapTo(HashSet()) { listOf(it.reimbursementId, it.expenseId) } + dao.splitsOf(created.map { it.txnId }.take(900)).map { it.txnId }
         return UndoPlan(
             created.map { now.getValue(it.txnId) },
             matched.map { Snapshot.revert(now.getValue(it.txnId), it.oldTxn!!, it.newTxn!!) },
@@ -338,9 +418,10 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
     /** Takes back a whole import: deletes what it created, and puts what it updated back as it was. */
     suspend fun undoImport(batch: Long): UndoPlan = writing.withLock {
         val plan = undoPlan(batch)
-        val restored = prepare(plan.restored.map { Draft(it) }, currentBook()).txns
+        val prepared = prepare(plan.restored.map { Draft(it) }, currentBook())
+        val restored = prepared.txns
         val payees = (plan.deleted + find(restored.map { it.id }).values).mapNotNullTo(HashSet()) { it.payeeId }
-        dao.undo(batch, restored, payees)
+        dao.undo(batch, restored, prepared.splits, payees)
         plan
     }
 
@@ -357,7 +438,7 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         val known = find(d.offsets.flatMap { listOf(it.reimbursementId, it.expenseId) }) + back.associateBy { it.id }
         val offsets = d.offsets.filter { it.reimbursementId in known && it.expenseId in known }
         check((dao.offsets().first() + offsets).filter { it.reimbursementId in known && it.expenseId in known }, known, book)
-        dao.restore(Deleted(back, d.lines, offsets))
+        dao.restore(Deleted(back, d.lines, offsets, d.splits))
     }
 
     /** Renames a payee. Given the name of another one, merges into that instead. Returns the id that remains. */
@@ -463,8 +544,11 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         val book = currentBook()
         // Without a date, an opening balance is the one before the first transaction.
         val dated = a.openingDate != null || a.opening == (book.account(a.id)?.opening ?: 0L)
-        val account = a.copy(name = a.name.trim(), openingDate = if (dated) a.openingDate else dao.firstDay(a.id) ?: LocalDate.now())
+        val card = a.type == AccountType.CREDIT_CARD
+        val account = a.copy(statementDay = a.statementDay.takeIf { card }, dueDay = a.dueDay.takeIf { card }, name = a.name.trim(), openingDate = if (dated) a.openingDate else dao.firstDay(a.id) ?: LocalDate.now())
         require(account.name.isNotEmpty()) { "Account name is empty" }
+        require(listOfNotNull(account.statementDay, account.dueDay).all { it in 1..31 }) { "The statement and due days are days of the month, from 1 to 31" }
+        require(account.dueDay == null || account.statementDay != null) { "A due day needs a statement day too" }
         require(Money.isValid(account.currency)) { "Unknown currency ${account.currency}" }
         require(book.accounts.none { it.id != a.id && it.name.equals(account.name, true) }) { "An account named ${account.name} already exists" }
         if (a.id == 0L) return@withLock dao.insert(account)
@@ -503,6 +587,7 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         val account = requireNotNull(book.account(t.accountId)) { "No account with id ${t.accountId}" }
         require(t.amount > 0) { "Amount must be greater than zero" }
         require(t.personId == null || book.person(t.personId) != null) { "No person with id ${t.personId}" }
+        require(t.tripId == null || book.trip(t.tripId) != null) { "No trip with id ${t.tripId}" }
         t.cardId?.let {
             val card = requireNotNull(book.card(it)) { "No card with id $it" }
             require(card.accountId == t.accountId) { "${card.label} is a card of ${book.account(card.accountId)?.name}, not of ${account.name}" }
@@ -510,9 +595,13 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         if (t.kind == Kind.TRANSFER) {
             val to = requireNotNull(book.account(t.toAccountId)) { "A transfer needs a destination account" }
             require(to.id != account.id) { "A transfer needs two different accounts" }
-            val toAmount = if (to.currency == account.currency) t.amount else t.toAmount
+            val fee = t.fee?.takeIf { it != 0L }
+            require(fee == null || (fee > 0 && fee < t.amount)) { "The fee is part of the amount that left the account, so it must be less than that" }
+            val category = t.categoryId.takeIf { fee != null }?.let { requireNotNull(book.category(it)) { "No category with id $it" } }
+            require(category?.income != true) { "The fee needs an expense category, not ${category?.name}" }
+            val toAmount = if (to.currency == account.currency) t.amount - (fee ?: 0) else t.toAmount
             require(toAmount != null && toAmount > 0) { "A transfer between currencies needs the amount received" }
-            return t.copy(toAmount = toAmount, categoryId = null, autoCategory = false, payeeId = null, awaiting = false, origAmount = null, origCurrency = null, note = t.note.trim())
+            return t.copy(toAmount = toAmount, fee = fee, categoryId = category?.id, autoCategory = false, payeeId = null, awaiting = false, origAmount = null, origCurrency = null, note = t.note.trim())
         }
         t.categoryId?.let {
             val c = requireNotNull(book.category(it)) { "No category with id $it" }
@@ -522,7 +611,7 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         val foreign = t.origCurrency != null && t.origCurrency != account.currency
         require(!foreign || (Money.isValid(t.origCurrency) && (t.origAmount ?: 0) > 0)) { "Invalid original amount" }
         return t.copy(
-            toAccountId = null, toAmount = null, note = t.note.trim(), autoCategory = t.autoCategory && t.categoryId != null, awaiting = t.awaiting && t.kind == Kind.EXPENSE,
+            toAccountId = null, toAmount = null, fee = null, note = t.note.trim(), autoCategory = t.autoCategory && t.categoryId != null, awaiting = t.awaiting && t.kind == Kind.EXPENSE,
             origAmount = t.origAmount.takeIf { foreign }, origCurrency = t.origCurrency.takeIf { foreign },
         )
     }

@@ -86,6 +86,7 @@ fun EntryScreen(vm: MainViewModel, entry: Entry, book: Book) {
     var openCategory by remember(entry, entry.kind) { mutableStateOf<Long?>(null) }
     BackHandler(openCategory != null) { openCategory = null }
     StoredLinks(vm, entry)
+    StoredSplits(vm, entry, book)
 
     fun pick(id: Long) {
         openCategory = null
@@ -179,10 +180,13 @@ private fun Details(vm: MainViewModel, entry: Entry, book: Book) {
             AssistChip({ choosingPayee = true }, { Text(entry.payee.ifEmpty { "Payee" }, maxLines = 1, overflow = TextOverflow.Ellipsis) })
             AccountChip(entry, book)
         }
+        if (entry.kind == Kind.TRANSFER) FeeChip(entry, book)
         if (book.people.isNotEmpty()) PersonChip(entry, book)
         if (entry.original?.pending == true) FilterChip(entry.pending, { entry.pending = !entry.pending }, { Text("Pending") })
         DateChip(entry)
         AssistChip({ editingNote = true }, { Text(entry.note.ifEmpty { "Note" }, maxLines = 1, overflow = TextOverflow.Ellipsis) })
+        TripChip(entry, book)
+        if (entry.kind == Kind.EXPENSE) SplitChip(entry, book)
         if (entry.kind == Kind.EXPENSE && entry.original == null) AwaitingChip(entry)
     }
     if (choosingPayee) PayeePicker(book, entry.payee, entry.kind, { choosingPayee = false }) { entry.changePayee(it, book); choosingPayee = false }

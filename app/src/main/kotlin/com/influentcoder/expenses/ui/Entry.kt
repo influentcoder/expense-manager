@@ -10,6 +10,9 @@ import com.influentcoder.expenses.data.Draft
 import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.Money
 import com.influentcoder.expenses.data.Offset
+import com.influentcoder.expenses.data.Split
+import com.influentcoder.expenses.data.StatementRow
+import com.influentcoder.expenses.data.tripOn
 import com.influentcoder.expenses.data.Txn
 import com.influentcoder.expenses.data.offset
 import java.time.LocalDate
@@ -63,6 +66,25 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
     /** True while the amount is what the linked expenses add up to, not one that was typed. */
     private var amountFromLinks = false
 
+    /** Parts besides the first, which gets what they leave of the amount and has the category of the form. */
+    data class Part(val key: Int, val amount: String = "", val categoryId: Long? = null, val personId: Long? = null)
+
+    var parts by mutableStateOf(emptyList<Part>())
+        private set
+    private var partsChanged = false
+    private var firstFor by mutableStateOf<StatementRow.Who?>(null)
+
+    /** Whom the first part is for: whoever paid, unless told otherwise. */
+    var restPerson: Long?
+        get() = firstFor.let { if (it == null) personId else it.id }
+        set(id) { firstFor = StatementRow.Who(id); partsChanged = true }
+
+    /** Transfers only: what it cost, as typed. The category is then that of the fee. */
+    var fee by mutableStateOf("")
+
+    private var trip by mutableStateOf(original?.tripId)
+    private var tripPicked by mutableStateOf(original != null)
+
     private var loaded = original == null
 
     /** True while the category is one that came with the payee, not one that was picked. */
@@ -80,6 +102,7 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
         personFromCard = book.card(t.cardId)?.let { it.personId == t.personId } ?: false
         val currency = book.account(t.accountId)?.currency ?: return
         amount = text(t.origAmount ?: t.amount, t.origCurrency ?: currency)
+        fee = t.fee?.let { text(it, currency) } ?: ""
         second = when {
             t.origCurrency != null -> text(t.amount, currency)
             t.kind == Kind.TRANSFER -> book.account(t.toAccountId)?.let { text(t.toAmount!!, it.currency) }
@@ -102,7 +125,44 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
     /** The second amount, typed or converted; null if there is no exchange rate to convert with. */
     fun secondMinor(book: Book): Long? {
         val to = secondCurrency(book) ?: return null
-        return second?.let { parse(it, to) } ?: book.convert(minor(book), currency(book), to, date ?: LocalDate.now())
+        return second?.let { parse(it, to) } ?: book.convert(minor(book) - feeMinor(book), currency(book), to, date ?: LocalDate.now())
+    }
+
+    fun feeMinor(book: Book): Long = if (kind == Kind.TRANSFER) parse(fee.trim().replace(',', '.'), currency(book)) else 0
+    fun feeCategory(id: Long?) { categoryId = id }
+
+    /** Shows the parts that are stored, unless they were changed here already. */
+    fun loadSplits(stored: List<Split>, book: Book) {
+        val t = original
+        if (partsChanged || parts.isNotEmpty() || stored.size < 2 || t == null) return
+        val currency = t.origCurrency ?: book.account(t.accountId)?.currency ?: return
+        firstFor = StatementRow.Who(stored[0].personId)
+        parts = stored.drop(1).mapIndexed { i, s -> Part(i, text(s.amount, currency), s.categoryId, s.personId) }
+    }
+
+    fun rest(book: Book): Long = minor(book) - parts.sumOf { it.minor(book) }
+    private fun Part.minor(book: Book) = parse(amount.trim().replace(',', '.'), currency(book))
+
+    fun addPart() = change(parts + Part((parts.maxOfOrNull { it.key } ?: -1) + 1, categoryId = categoryId, personId = restPerson))
+    fun changePart(i: Int, p: Part) = change(parts.mapIndexed { n, old -> if (n == i) p else old })
+    fun removePart(i: Int) = change(parts.filterIndexed { n, _ -> n != i })
+    fun dropEmptyParts(book: Book) { if (parts.any { it.minor(book) == 0L }) change(parts.filter { it.minor(book) != 0L }) }
+    private fun change(new: List<Part>) {
+        parts = new
+        partsChanged = true
+    }
+
+    private fun splits(book: Book): List<Split>? = when {
+        kind != Kind.EXPENSE -> null
+        parts.isEmpty() -> if (partsChanged && original != null) emptyList() else null
+        else -> listOf(Split(amount = rest(book), categoryId = categoryId, personId = restPerson)) + parts.map { Split(amount = it.minor(book), categoryId = it.categoryId, personId = it.personId) }
+    }
+
+    /** New spending during a trip is part of it, unless told otherwise. */
+    fun tripId(book: Book): Long? = if (tripPicked) trip else book.tripOn(date ?: LocalDate.now())?.id.takeIf { kind == Kind.EXPENSE || kind == Kind.REIMBURSEMENT }
+    fun pickTrip(id: Long?) {
+        trip = id
+        tripPicked = true
     }
 
     fun press(key: Char, book: Book) {
@@ -227,7 +287,7 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
         return "Before the opening balance of ${a.name} (${dayLabel(a.openingDate!!)}), which may already include this"
     }
 
-    fun toDraft(book: Book): Draft? = toTxn(book)?.let { Draft(it, payee, offsets(it, book)) }
+    fun toDraft(book: Book): Draft? = toTxn(book)?.let { Draft(it, payee, offsets(it, book), splits(book)) }
 
     /** Null while something needed is missing. */
     fun toTxn(book: Book): Txn? {
@@ -235,10 +295,11 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
         val entered = minor(book).takeIf { it > 0 } ?: return null
         val converted = if (secondCurrency(book) != null) secondMinor(book)?.takeIf { it > 0 } ?: return null else null
         val base = original ?: Txn(kind = kind, date = LocalDate.now(), accountId = 0, amount = 0)
-        val t = base.copy(kind = kind, date = date ?: LocalDate.now(), accountId = account.id, note = note, pending = pending, awaiting = awaiting && kind == Kind.EXPENSE, personId = personId, cardId = cardId?.takeIf { book.card(it)?.accountId == account.id })
+        val t = base.copy(kind = kind, date = date ?: LocalDate.now(), accountId = account.id, note = note, tripId = tripId(book), pending = pending, awaiting = awaiting && kind == Kind.EXPENSE, personId = personId, cardId = cardId?.takeIf { book.card(it)?.accountId == account.id })
         if (kind == Kind.TRANSFER) {
             val to = book.account(toAccountId)?.takeIf { it.id != account.id } ?: return null
-            return t.copy(amount = entered, toAccountId = to.id, toAmount = converted ?: entered, categoryId = null)
+            val cost = feeMinor(book).takeIf { it > 0 }
+            return t.copy(amount = entered, toAccountId = to.id, toAmount = converted ?: entered, fee = cost, categoryId = categoryId.takeIf { cost != null })
         }
         return t.copy(
             amount = converted ?: entered,

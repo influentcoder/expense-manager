@@ -14,6 +14,8 @@ class Book(
     val people: List<Person> = emptyList(),
     val cards: List<Card> = emptyList(),
     val rules: List<Rule> = emptyList(),
+    /** The latest first. */
+    val trips: List<Trip> = emptyList(),
 ) {
     val accounts: List<Account> = balances.map { it.account }
     val activeAccounts: List<Account> = accounts.filter { !it.archived }
@@ -37,6 +39,7 @@ class Book(
     fun person(id: Long?): Person? = personById[id]
     fun personName(id: Long?): String = person(id)?.name ?: ME
     fun card(id: Long?): Card? = cardById[id]
+    fun trip(id: Long?): Trip? = trips.find { it.id == id }
 
     fun payee(id: Long?): Payee? = payeeById[id]?.payee
     fun payee(name: String): PayeeInfo? = payeeByName[name.trim().lowercase()]

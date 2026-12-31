@@ -11,6 +11,11 @@ Everything stays on the phone, and an AI assistant on the same phone can work wi
 - Rules that clean up and categorise what is imported, offered when you correct a transaction
 - Balance checks against the bank, showing what happened since an account last matched
 - Bank statements matched with what you entered, through an AI assistant
+- Credit cards with a statement and due day: what is owed, what the last statement billed and what is left to pay
+- Transfer fees as part of the transfer, counted as spending
+- Expenses split across categories or people
+- Trips that total a holiday across categories and currencies
+- Subscriptions detected from what you paid, with an alert when a price changes
 - Categories with one level of sub-categories, all editable
 - Monthly breakdown by category
 - "Add expense" Quick Settings tile
@@ -34,6 +39,8 @@ Any other MCP client that speaks Streamable HTTP works too, with the same URL an
 | `import_statement` | Dry run, then import or reconcile a bank statement; repeating it adds nothing |
 | `get_balance`, `record_checkpoint` | Balance on a date, and how it compares with the bank |
 | `list_rules`, `save_rule`, `delete_rule` | Rules for imported rows, with a preview of the past transactions they change |
+| `list_trips`, `save_trip`, `delete_trip` | What each holiday cost |
+| `list_recurring` | Subscriptions, when they are next due, and price changes |
 | `list_imports`, `undo_import` | See past imports and take one back as a whole |
 | `list_payees`, `rename_payee` | Look up, rename and merge |
 | `save_account`, `save_category`, `save_person`, `save_card` | Create, rename, archive |

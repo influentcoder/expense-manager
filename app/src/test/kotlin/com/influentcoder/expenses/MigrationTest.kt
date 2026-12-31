@@ -6,7 +6,10 @@ import com.influentcoder.expenses.data.ExpenseDb
 import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.Offset
 import com.influentcoder.expenses.data.Prefs
+import com.influentcoder.expenses.data.AccountType
 import com.influentcoder.expenses.data.Repo
+import com.influentcoder.expenses.data.SpendingSum
+import com.influentcoder.expenses.data.spending
 import com.influentcoder.expenses.data.Rule
 import com.influentcoder.expenses.data.RuleDraft
 import com.influentcoder.expenses.data.RowStatus
@@ -169,5 +172,28 @@ class MigrationTest {
         assertEquals(true, repo.checks(1).first().single().matches)
         val effect = repo.preview(RuleDraft(Rule(text = "Kiosk", categoryId = 5)))
         assertEquals(listOf(8L) to listOf(7L), effect.changes.map { it.old.id } to effect.kept.map { it.id })
+    }
+
+    @Test fun `version 8 keeps everything, with regular accounts and nothing split`() = runBlocking {
+        create(
+            8,
+            "INSERT INTO account(id, name, currency, opening, openingDate) VALUES (1, 'DBS', 'SGD', 10000, '2026-12-01'), (2, 'Cash', 'SGD', 0, NULL)",
+            "INSERT INTO category(id, name, emoji, income) VALUES (4, 'Food', 'x', 0)",
+            "INSERT INTO payee(id, name) VALUES (3, 'Kiosk')",
+            "INSERT INTO txn(id, kind, date, accountId, amount, categoryId, payeeId, note, createdAt, autoCategory) VALUES (7, 'EXPENSE', '2026-12-28', 1, 1250, 4, 3, '', 5, 1)",
+            "INSERT INTO txn(id, kind, date, accountId, amount, toAccountId, toAmount, note, createdAt) VALUES (8, 'TRANSFER', '2026-12-29', 1, 100, 2, 100, '', 5)",
+            "INSERT INTO txn(id, kind, date, accountId, amount, categoryId, note, createdAt) VALUES (9, 'REIMBURSEMENT', '2026-12-30', 1, 250, 4, '', 5)",
+            "INSERT INTO reimbursement(reimbursementId, expenseId, received, amount) VALUES (9, 7, 250, 250)",
+            "INSERT INTO import_batch(id, accountId, createdAt) VALUES (1, 1, 5)",
+            "INSERT INTO bank_line(accountId, txnId, date, amount, text, batchId) VALUES (1, 7, '2026-12-30', -1250, 'KIOSK', 1)",
+            "INSERT INTO rule(id, text, payeeId) VALUES (1, 'KIOSK', 3)",
+        )
+        val repo = Repo(ExpenseDb.open(context).dao(), Prefs(context), CoroutineScope(Dispatchers.Default))
+        val book = repo.currentBook()
+        assertEquals(listOf(8900L, 100L), book.balances.map { it.balance })
+        assertEquals(listOf(AccountType.REGULAR, AccountType.REGULAR), book.accounts.map { it.type })
+        assertEquals(listOf(1, 1, 1), listOf(repo.offsets().first().size, repo.imports().first().size, book.rules.size))
+        assertEquals(true, repo.txns(listOf(7)).single().autoCategory)
+        assertEquals(1000L, SpendingSum.of(book.spending(repo.txns(listOf(7, 8, 9)), repo.offsets().first(), repo.splits().first(), "SGD")).net)
     }
 }

@@ -18,6 +18,8 @@ data class StatementRow(
     val otherAccountId: Long? = null,
     /** What the other account received or paid, if in another currency. */
     val otherAmount: Long? = null,
+    /** What the transfer cost, in the currency of the account it left; part of the amount that left. */
+    val fee: Long? = null,
     /** The transaction this row is, when that was decided by hand. */
     val txnId: Long? = null,
     /** Decided by hand: this row matches nothing that exists. */
@@ -209,7 +211,7 @@ class StatementMatcher(
         if (r.otherAccountId != null && t.id in tied || otherRef(r, t.refOn(account.id), t.pending)) return null
         val exact = when {
             r.otherAccountId != null && transfer && r.otherAccountId != t.accountId && r.otherAccountId != t.toAccountId -> return null
-            isOtherSide(r, t) -> t.amount == (r.otherAmount ?: abs(r.amount).takeIf { currency(t.accountId) == account.currency } ?: return null)
+            isOtherSide(r, t) -> t.amount == (r.otherAmount ?: atOtherSide(r, r.fee).takeIf { currency(t.accountId) == account.currency } ?: return null)
             else -> {
                 val leg = ownLeg(t) ?: return null
                 val sameOriginal = t.origCurrency != null && t.origCurrency == r.origCurrency
@@ -237,6 +239,9 @@ class StatementMatcher(
     /** True when [t] is [r]'s transfer as seen, so far only, by the other account. */
     private fun isOtherSide(r: StatementRow, t: Txn): Boolean =
         t.accountId == r.otherAccountId && t.kind == (if (r.amount < 0) Kind.INCOME else Kind.EXPENSE)
+
+    /** What the other account of the same currency got or gave. */
+    private fun atOtherSide(r: StatementRow, fee: Long?): Long = abs(r.amount) + r.amount.sign() * (fee ?: 0)
 
     private fun mayBeOtherSide(r: StatementRow, t: Txn): Boolean =
         t.accountId != account.id && t.kind == (if (r.amount < 0) Kind.INCOME else Kind.EXPENSE) && t.amount == abs(r.amount) &&
@@ -268,8 +273,12 @@ class StatementMatcher(
         val amount = abs(r.amount)
         if (t.kind != Kind.TRANSFER) return if (r.otherAccountId == null) fill(r, t.copy(amount = amount)) else Draft(transfer(r, t, t.amount.takeIf { isOtherSide(r, t) }))
         val sameCurrency = currency(t.accountId) == currency(t.toAccountId)
-        require(!sameCurrency || t.amount == amount || entered.pending) { "Transaction ${t.id} is a transfer of a different amount" }
-        return Draft(if (sameCurrency) t.copy(amount = amount, toAmount = amount) else if (t.accountId == account.id) t.copy(amount = amount) else t.copy(toAmount = amount))
+        val leaves = t.accountId == account.id
+        if (!sameCurrency) return Draft(if (leaves) t.copy(amount = amount, fee = t.fee ?: r.fee) else t.copy(toAmount = amount))
+        // More left than arrived: someone said this is the same transfer, so the rest is what it cost.
+        val lost = if (leaves) amount - t.toAmount!! else t.amount - amount
+        val fee = if (entered.pending || abs(ownLeg(t)!!) == amount) t.fee ?: r.fee else lost.also { require(it > 0) { "Transaction ${t.id} is a transfer of a different amount" } }
+        return Draft(if (leaves) t.copy(amount = amount, toAmount = amount - (fee ?: 0), fee = fee) else t.copy(amount = amount + (fee ?: 0), toAmount = amount, fee = fee))
     }
 
     private fun fill(r: StatementRow, t: Txn): Draft {
@@ -290,12 +299,14 @@ class StatementMatcher(
         val other = requireNotNull(book.account(r.otherAccountId)) { "No account with id ${r.otherAccountId}" }
         require(t.id !in tied) { "Transaction ${t.id} is linked to a reimbursement; unlink it before making it a transfer" }
         val amount = abs(r.amount)
-        val otherAmount = if (other.currency == account.currency) amount else known ?: r.otherAmount
+        val otherAmount = if (other.currency == account.currency) atOtherSide(r, r.fee ?: t.fee) else known ?: r.otherAmount
             ?: requireNotNull(book.convert(amount, account.currency, other.currency, r.date)) { "No ${account.currency}-${other.currency} exchange rate; give other_amount" }
         val transfer = if (r.amount < 0) t.copy(kind = Kind.TRANSFER, accountId = account.id, amount = amount, toAccountId = other.id, toAmount = otherAmount)
         else t.copy(kind = Kind.TRANSFER, accountId = other.id, amount = otherAmount, toAccountId = account.id, toAmount = amount)
         fun ref(id: Long) = if (id == account.id) r.externalRef ?: t.refOn(id) else t.refOn(id)
         return transfer.copy(
+            // The category is that of the fee, not of what this was taken for.
+            fee = r.fee ?: t.fee, categoryId = r.categoryId ?: t.categoryId.takeIf { t.kind == Kind.TRANSFER },
             cardId = transfer.cardId?.takeIf { book.card(it)?.accountId == transfer.accountId },
             externalRef = ref(transfer.accountId), toExternalRef = ref(transfer.toAccountId!!),
         )

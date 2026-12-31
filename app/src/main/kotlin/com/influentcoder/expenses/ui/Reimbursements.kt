@@ -55,8 +55,8 @@ import com.influentcoder.expenses.data.outstanding
 import java.time.LocalDate
 import kotlinx.coroutines.flow.first
 
-private fun Book.title(t: Txn): String = payee(t.payeeId)?.name ?: t.note.ifEmpty { category(t.categoryId)?.name ?: "Uncategorised" }
-private fun Book.currency(t: Txn): String = account(t.accountId)?.currency ?: home
+fun Book.title(t: Txn): String = account(t.toAccountId)?.let { "To ${it.name}" } ?: payee(t.payeeId)?.name ?: t.note.ifEmpty { category(t.categoryId)?.name ?: "Uncategorised" }
+fun Book.currency(t: Txn): String = account(t.accountId)?.currency ?: home
 
 /** Brings the links of a stored reimbursement into the form. */
 @Composable

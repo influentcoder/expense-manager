@@ -1,9 +1,10 @@
 package com.influentcoder.expenses.data
 
+import java.math.BigInteger
 import kotlin.math.min
 
 /** Spending in a single currency. What came back counts against the expense it was for, whenever it arrived. */
-class Spending(val txn: Txn, val gross: Long?, val reimbursed: Long?)
+class Spending(val txn: Txn, val gross: Long?, val reimbursed: Long?, val categoryId: Long? = txn.categoryId, val personId: Long? = txn.personId)
 
 /** Totals, with the number of items left out for want of an exchange rate. */
 data class SpendingSum(val gross: Long, val reimbursed: Long, val unconverted: Int) {
@@ -21,16 +22,40 @@ data class SpendingSum(val gross: Long, val reimbursed: Long, val unconverted: I
  * The spending of the period [txns] cover; the only definition of it, for the UI and the AI tools alike.
  * [offsets] must include those from reimbursements outside the period. The part of a reimbursement that
  * isn't linked to an expense counts on its own, in its own category, for its own person and on its own date.
+ * An expense that is split counts once for each part, and what came back is shared among them. Of a transfer, only the fee counts.
  */
-fun Book.spending(txns: List<Txn>, offsets: List<Offset>, currency: String = home): List<Spending> {
+fun Book.spending(txns: List<Txn>, offsets: List<Offset>, splits: List<Split>, currency: String = home): List<Spending> {
+    val parts = splits.groupBy { it.txnId }
     val byExpense = offsets.groupBy { it.expenseId }
     val byReimbursement = offsets.groupBy { it.reimbursementId }
-    return txns.mapNotNull { t ->
+    return txns.flatMap { t ->
         when (t.kind) {
-            Kind.EXPENSE -> Spending(t, amountIn(currency, t), amountIn(currency, t, byExpense[t.id].orEmpty().sumOf { it.amount }))
-            Kind.REIMBURSEMENT -> (t.amount - byReimbursement[t.id].orEmpty().sumOf { it.received }).takeIf { it > 0 }?.let { Spending(t, 0, amountIn(currency, t, it)) }
-            Kind.INCOME, Kind.TRANSFER -> null
+            Kind.EXPENSE -> {
+                val gross = amountIn(currency, t)
+                val back = amountIn(currency, t, byExpense[t.id].orEmpty().sumOf { it.amount })
+                val own = parts[t.id]?.sortedBy { it.position } ?: return@flatMap listOf(Spending(t, gross, back))
+                val weights = own.map { it.amount }
+                val grosses = gross?.let { allocate(it, weights) }
+                val backs = back?.let { allocate(it, weights) }
+                own.mapIndexed { i, s -> Spending(t, grosses?.get(i), backs?.get(i), s.categoryId, s.personId) }
+            }
+            Kind.REIMBURSEMENT -> (t.amount - byReimbursement[t.id].orEmpty().sumOf { it.received }).takeIf { it > 0 }.let { left -> if (left == null) emptyList() else listOf(Spending(t, 0, amountIn(currency, t, left))) }
+            Kind.TRANSFER -> if (t.fee == null) emptyList() else listOf(Spending(t, amountIn(currency, t, t.fee), 0))
+            Kind.INCOME -> emptyList()
         }
+    }
+}
+
+/** Divides [total] in proportion to [weights], to the last cent. */
+fun allocate(total: Long, weights: List<Long>): List<Long> {
+    if (total < 0) return allocate(-total, weights).map { -it }
+    val sum = weights.sum().toBigInteger()
+    var weight = 0L
+    var given = 0L
+    return weights.map { w ->
+        weight += w
+        val upTo = (total.toBigInteger() * weight.toBigInteger() * BigInteger.TWO + sum) / (sum * BigInteger.TWO)
+        (upTo.toLong() - given).also { given += it }
     }
 }
 

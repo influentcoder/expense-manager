@@ -50,16 +50,24 @@ enum class Tab(val label: String, val icon: Int) {
     Settings("Settings", R.drawable.ic_tune),
 }
 
+/** Pages that open from Activity. */
+enum class Page(val label: String) { Trips("Trips"), Recurring("Recurring payments") }
+
 class MainActivity : ComponentActivity() {
-    private val requestedTab = mutableStateOf<Tab?>(null)
+    private val requested = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null && intent.action == ACTION_RECURRING) requested.value = ACTION_RECURRING
         setContent {
             ExpensesTheme {
                 val vm = viewModel { MainViewModel(app.repo) }
-                requestedTab.value?.let { vm.open(it); requestedTab.value = null }
+                requested.value?.let {
+                    vm.open(if (it == ACTION_RECURRING) Tab.Activity else Tab.Add)
+                    if (it == ACTION_RECURRING) vm.page = Page.Recurring
+                    requested.value = null
+                }
                 Main(vm)
             }
         }
@@ -67,7 +75,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.action == ACTION_ADD) requestedTab.value = Tab.Add
+        intent.action?.takeIf { it == ACTION_ADD || it == ACTION_RECURRING }?.let { requested.value = it }
     }
 
     override fun onStart() {
@@ -78,6 +86,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val ACTION_ADD = "com.influentcoder.expenses.ADD"
+        const val ACTION_RECURRING = "com.influentcoder.expenses.RECURRING"
     }
 }
 
@@ -96,6 +105,10 @@ class MainViewModel(val repo: Repo) : ViewModel() {
     var whose by mutableStateOf(Whose.Everyone)
     var byPerson by mutableStateOf(false)
 
+    /** The page open over Activity, and the trip open on it. */
+    var page by mutableStateOf<Page?>(null)
+    var trip by mutableStateOf<Long?>(null)
+
     /** The account being looked at, and the date of the balance check that is open. */
     var account by mutableStateOf<Long?>(null)
     var check by mutableStateOf<LocalDate?>(null)
@@ -110,6 +123,8 @@ class MainViewModel(val repo: Repo) : ViewModel() {
         edited = null
         rule = null
         rules = false
+        page = null
+        trip = null
         account = null
         tab = t
     }

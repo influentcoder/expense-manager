@@ -30,6 +30,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.influentcoder.expenses.data.AccountBalance
+import com.influentcoder.expenses.data.AccountType
 import com.influentcoder.expenses.data.BalanceCheck
 import com.influentcoder.expenses.data.Book
 import com.influentcoder.expenses.data.Checkpoint
@@ -52,6 +53,7 @@ fun AccountScreen(vm: MainViewModel, b: AccountBalance, book: Book, onBack: () -
     val (a, balance) = b
     BackHandler { if (vm.check != null) vm.check = null else onBack() }
     val checks by remember(a.id) { vm.repo.checks(a.id) }.collectAsStateWithLifecycle(emptyList())
+    val bills by remember { vm.repo.bills() }.collectAsStateWithLifecycle(null)
     val open = checks.find { it.checkpoint.date == vm.check }
     if (open != null) return CheckScreen(vm, open, book, a.currency) { vm.check = null }
 
@@ -73,6 +75,22 @@ fun AccountScreen(vm: MainViewModel, b: AccountBalance, book: Book, onBack: () -
             Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), Arrangement.spacedBy(8.dp)) {
                 Button({ recording = true }) { Text("Check with bank") }
                 OutlinedButton({ editing = true }) { Text("Edit account") }
+            }
+        }
+        if (a.type == AccountType.CREDIT_CARD) item {
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), Arrangement.spacedBy(4.dp)) {
+                SectionLabel("Credit card")
+                Figure("Owed now", Money.format(maxOf(0, -balance), a.currency))
+                val bill = bills?.get(a.id)
+                if (bills == null) Unit
+                else if (bill == null) Text(if (a.statementDay == null) "Set the statement and due days under Edit account to see what to pay, and when." else "The last statement is from before the opening balance.", color = colors.onSurfaceVariant)
+                else {
+                    Figure("Statement of ${dayLabel(bill.statementDate)}", Money.format(bill.billed, a.currency))
+                    if (bill.paid > 0) Figure("Paid since", Money.format(bill.paid, a.currency))
+                    if (bill.left > 0) Figure("To pay" + (bill.dueDate?.let { " by ${dayLabel(it)}" } ?: ""), Money.format(bill.left, a.currency), if (bill.isOverdue(LocalDate.now())) colors.error else colors.primary)
+                    else Text("✓ Nothing left to pay", color = colors.primary)
+                    Text("Next statement: ${dayLabel(bill.nextStatement)}. A payment is a transfer to this account.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                }
             }
         }
         item { SectionLabel("Balance checks", Modifier.padding(start = 16.dp, top = 12.dp)) }

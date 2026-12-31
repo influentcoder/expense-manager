@@ -22,6 +22,9 @@ import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.StatementRow
 import com.influentcoder.expenses.data.Rule as LedgerRule
 import com.influentcoder.expenses.data.RuleDraft
+import com.influentcoder.expenses.data.Draft
+import com.influentcoder.expenses.data.Split
+import com.influentcoder.expenses.data.Trip
 import com.influentcoder.expenses.data.Txn
 import com.influentcoder.expenses.ui.ExpensesTheme
 import com.influentcoder.expenses.ui.Main
@@ -420,5 +423,104 @@ class ScreensTest {
         await("Save and change 1")
         compose.onNodeWithContentDescription("Back").performClick()
         await("Add rule")
+    }
+
+    @Test fun `cards, splits, fees, trips and subscriptions`() {
+        val today = LocalDate.now()
+        runBlocking {
+            vm.repo.sampleData()
+            fun cat(name: String) = runBlocking { vm.repo.currentBook().categories.first { it.name == name }.id }
+            val anna = vm.repo.savePerson(null, "Anna")
+            val visa = vm.repo.save(com.influentcoder.expenses.data.Account(name = "Visa", currency = "EUR", type = com.influentcoder.expenses.data.AccountType.CREDIT_CARD, statementDay = today.minusDays(3).dayOfMonth, dueDay = today.plusDays(12).dayOfMonth, openingDate = today.minusYears(1)))
+            fun e(back: Long, cents: Long, name: String, account: Long = visa) = Txn(kind = Kind.EXPENSE, date = today.minusDays(back), accountId = account, amount = cents, categoryId = cat(name))
+            vm.repo.save(listOf(Draft(e(10, 12_000, "Electronics"), "Camera shop"), Draft(e(1, 2_500, "Taxi"))))
+            vm.repo.save(listOf(3L, 2L, 1L, 0L).map { m -> Draft(e(0, if (m == 0L) 1_399 else 1_199, "Subscriptions").copy(date = today.minusMonths(m)), "Streamflix") })
+            vm.repo.save(Draft(e(0, 9_000, "Groceries", 1), "Hypermarket", splits = listOf(Split(amount = 6_000, categoryId = cat("Groceries")), Split(amount = 3_000, categoryId = cat("Clothes"), personId = anna))))
+            vm.repo.save(Txn(kind = Kind.TRANSFER, date = today, accountId = 1, amount = 10_500, fee = 500, categoryId = cat("Other"), toAccountId = 2))
+            val trip = vm.repo.save(Trip(name = "Kyoto", startDate = today.minusDays(5), endDate = today))
+            vm.repo.save(vm.repo.currentBook().let { all().filter { it.note == "Ramen" || it.categoryId == cat("Taxi") } }.map { Draft(it.copy(tripId = trip)) })
+        }
+        show()
+        compose.onNodeWithText("Accounts").performClick()
+        await("€155.97 to pay by")
+        shot("cards")
+        tap("Visa")
+        await("To pay by")
+        shot("card")
+        compose.onNodeWithText("Activity").performClick()
+        await("Streamflix went up from €11.99 to €13.99")
+        await("split in 2")
+        shot("activity-new")
+        tap("Trips")
+        tap("Kyoto")
+        await("Paid: ")
+        shot("trip")
+        tap("Add transactions")
+        await("During the trip")
+        shot("trip-add")
+        compose.onNodeWithContentDescription("Back").performClick()
+        await("Edit trip")
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithContentDescription("Back").performClick()
+        tap("Recurring payments")
+        await("a month")
+        await("Monthly")
+        shot("recurring")
+        compose.onNodeWithText("OK").performClick()
+        compose.waitUntil(5_000) { compose.waitForIdle(); compose.onAllNodesWithText("went up", substring = true).fetchSemanticsNodes().isEmpty() }
+
+        // Changing the amount of a split changes its first part.
+        vm.edit(all().first { it.amount == 9_000L })
+        await("Split in 2")
+        val book = runBlocking { vm.repo.currentBook() }
+        compose.runOnIdle { vm.edited!!.run { backspace(); press('9', book) } }
+        tap("Split in 2")
+        await("The rest")
+        shot("split")
+        assertEquals(6_009L, vm.edited!!.rest(book))
+    }
+
+    @Test fun `the form saves parts, fees and the trip`() {
+        val today = LocalDate.now()
+        runBlocking { vm.repo.sampleData(); vm.repo.save(Trip(name = "Kyoto", startDate = today, endDate = today)) }
+        show()
+        await("Kyoto")
+        val book = runBlocking { vm.repo.currentBook() }
+        val n = all().size
+        fun type(e: com.influentcoder.expenses.ui.Entry, s: String) = s.forEach { e.press(it, book) }
+        compose.runOnIdle {
+            val e = vm.draft
+            type(e, "50")
+            e.pickCategory(book.categories.first { it.name == "Groceries" }.id)
+            e.addPart()
+            e.changePart(0, e.parts[0].copy(amount = "12,5", categoryId = book.categories.first { it.name == "Fun" }.id))
+            e.addPart()
+            e.dropEmptyParts(book)
+            vm.save(e, book)
+        }
+        awaitCount(n + 1)
+        val split = all().maxBy { it.id }
+        assertEquals(book.trips.single().id, split.tripId)
+        fun parts() = runBlocking { vm.repo.splits().first() }.filter { it.txnId == split.id }.map { it.amount }
+        assertEquals(listOf(3_750L, 1_250L), parts())
+
+        compose.runOnIdle {
+            val e = vm.draft
+            e.changeKind(Kind.TRANSFER, book)
+            type(e, "100")
+            e.changeToAccount(2)
+            e.fee = "2.50"
+        }
+        await("Fee €2.50")
+        shot("transfer-fee")
+        compose.runOnIdle { vm.save(vm.draft, book) }
+        awaitCount(n + 2)
+        all().maxBy { it.id }.let { assertEquals(listOf(10_000L, 9_750L, 250L, null), listOf(it.amount, it.toAmount, it.fee, it.tripId)) }
+
+        // Taking the parts away makes it whole again.
+        vm.edit(split)
+        await("Split in 2")
+        compose.runOnIdle { vm.edited!!.removePart(0); vm.save(vm.edited!!, book) }
+        compose.waitUntil(5_000) { compose.waitForIdle(); parts().isEmpty() }
     }
 }

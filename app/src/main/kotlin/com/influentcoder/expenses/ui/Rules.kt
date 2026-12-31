@@ -151,7 +151,7 @@ fun RuleScreen(vm: MainViewModel, book: Book, original: Rule, onBack: () -> Unit
         }
     }
     if (choosingPayee) PayeePicker(book, payee, rule.kind ?: if (rule.moneyIn == true) Kind.INCOME else Kind.EXPENSE, { choosingPayee = false }) { payee = it; choosingPayee = false }
-    if (choosingCategory) CategoryDialog(book, rule, { choosingCategory = false }) { rule = rule.copy(categoryId = it); choosingCategory = false }
+    if (choosingCategory) CategoryPicker(book, rule.sides(), "Leave open", { choosingCategory = false }) { rule = rule.copy(categoryId = it); choosingCategory = false }
 }
 
 /** With another type, and without what no longer goes with it. */
@@ -183,19 +183,21 @@ private fun ChangeRow(c: RuleChange, book: Book, ticked: Boolean, onToggle: () -
     }
 }
 
+private fun Rule.sides() = when {
+    kind != null -> listOf(kind == Kind.INCOME)
+    moneyIn != null -> listOf(moneyIn)
+    else -> listOf(false, true)
+}
+
+/** Expense categories, income ones or both, as [income] says. [none] offers to have none. */
 @Composable
-private fun CategoryDialog(book: Book, rule: Rule, onDismiss: () -> Unit, onPick: (Long?) -> Unit) {
-    val sides = when {
-        rule.kind != null -> listOf(rule.kind == Kind.INCOME)
-        rule.moneyIn != null -> listOf(rule.moneyIn)
-        else -> listOf(false, true)
-    }
+fun CategoryPicker(book: Book, income: List<Boolean>, none: String?, onDismiss: () -> Unit, onPick: (Long?) -> Unit) {
     AlertDialog(
         onDismiss, confirmButton = {}, dismissButton = { TextButton(onDismiss) { Text("Cancel") } }, title = { Text("Category") },
         text = {
             LazyColumn {
-                item { Item("Leave open", { onPick(null) }) }
-                items(sides.flatMap { book.topLevel(it) }.flatMap { listOf(it) + book.subs(it.id) }, key = { it.id }) { c -> Item("${c.emoji} ${book.path(c.id)}", { onPick(c.id) }) }
+                if (none != null) item { Item(none, { onPick(null) }) }
+                items(income.flatMap { book.topLevel(it) }.flatMap { listOf(it) + book.subs(it.id) }, key = { it.id }) { c -> Item("${c.emoji} ${book.path(c.id)}", { onPick(c.id) }) }
             }
         },
     )

@@ -12,6 +12,8 @@ import java.time.LocalDate
 /** A reimbursement is money that comes back for something spent: it has an expense category and reduces spending. */
 enum class Kind { EXPENSE, INCOME, TRANSFER, REIMBURSEMENT }
 
+enum class AccountType { REGULAR, CREDIT_CARD }
+
 @Entity(tableName = "account")
 data class Account(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -22,6 +24,10 @@ data class Account(
     @ColumnInfo(defaultValue = "0") val archived: Boolean = false,
     /** Null while unknown. What happened before this day may be part of [opening] already. */
     val openingDate: LocalDate? = null,
+    @ColumnInfo(defaultValue = "REGULAR") val type: AccountType = AccountType.REGULAR,
+    /** Credit cards only: the days of the month on which the statement is made up and by which it has to be paid. In a shorter month, its last day. */
+    val statementDay: Int? = null,
+    val dueDay: Int? = null,
 )
 
 /** What the bank says the balance was at the end of [date], to compare the ledger with. */
@@ -98,8 +104,9 @@ data class Card(
         ForeignKey(Payee::class, ["id"], ["payeeId"]),
         ForeignKey(Person::class, ["id"], ["personId"]),
         ForeignKey(Card::class, ["id"], ["cardId"]),
+        ForeignKey(Trip::class, ["id"], ["tripId"], onDelete = ForeignKey.SET_NULL),
     ],
-    indices = [Index("date"), Index("accountId"), Index("toAccountId"), Index("categoryId"), Index("payeeId"), Index("personId"), Index("cardId"),
+    indices = [Index("date"), Index("accountId"), Index("toAccountId"), Index("categoryId"), Index("payeeId"), Index("personId"), Index("cardId"), Index("tripId"),
         Index("accountId", "externalRef", unique = true), Index("toAccountId", "toExternalRef", unique = true)],
 )
 data class Txn(
@@ -109,6 +116,7 @@ data class Txn(
     val accountId: Long,
     /** Always positive, in minor units of the account's currency. */
     val amount: Long,
+    /** On a transfer, the category of its [fee]. On an expense that is split, that of the first [Split]. */
     val categoryId: Long? = null,
     val payeeId: Long? = null,
     /** Transfers only: destination, and the amount that arrives there in its currency. */
@@ -135,7 +143,13 @@ data class Txn(
     val toExternalRef: String? = null,
     /** The app worked out the category, from a rule or the payee. False if someone chose it, or for all that is known did: then no rule may change it. */
     @ColumnInfo(defaultValue = "0") val autoCategory: Boolean = false,
+    /** Transfers only: the part of [amount] that was charged for it and doesn't arrive. It counts as spending. */
+    val fee: Long? = null,
+    val tripId: Long? = null,
 ) {
+    /** In the currency of the purchase. */
+    val paid: Long get() = origAmount ?: amount
+
     fun refOn(account: Long): String? = if (accountId == account) externalRef else if (toAccountId == account) toExternalRef else null
 
     /** What this adds to the balance of an account, in its currency; null if it isn't involved. */
@@ -148,6 +162,36 @@ data class Txn(
         else -> null
     }
 }
+
+/** A holiday or the like. With both dates, new entries of those days are part of it unless told otherwise. */
+@Entity(tableName = "trip", indices = [Index("name", unique = true)])
+data class Trip(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    @ColumnInfo(collate = ColumnInfo.NOCASE) val name: String,
+    val startDate: LocalDate? = null,
+    val endDate: LocalDate? = null,
+)
+
+/** A part of an expense, for a category and a person of its own. There are none, or at least two that add up to [Txn.paid]. */
+@Entity(
+    tableName = "split",
+    primaryKeys = ["txnId", "position"],
+    foreignKeys = [
+        ForeignKey(Txn::class, ["id"], ["txnId"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(Category::class, ["id"], ["categoryId"]),
+        ForeignKey(Person::class, ["id"], ["personId"]),
+    ],
+    indices = [Index("categoryId"), Index("personId")],
+)
+data class Split(
+    val txnId: Long = 0,
+    val position: Int = 0,
+    /** In the currency of the purchase, so that it holds whatever the bank makes of that. */
+    val amount: Long,
+    val categoryId: Long? = null,
+    /** Whom it was for; null for the user. */
+    val personId: Long? = null,
+)
 
 /** The part of a reimbursement that pays back a given expense. */
 @Entity(

@@ -26,6 +26,11 @@ class Prefs(context: Context) {
     var lastAccount: Long by app.long("lastAccount")
     var ratesFetchedAt: Long by app.long("ratesFetchedAt")
 
+    /** [Recurring.key]s the user doesn't take for a subscription, and [Recurring.changeKey]s they have seen or were notified of. */
+    val notRecurring = StringSet(app, "notRecurring")
+    val seenPrices = StringSet(app, "seenPrices")
+    val notifiedPrices = StringSet(app, "notifiedPrices")
+
     private val _mcpEnabled = MutableStateFlow(mcp.getBoolean("enabled", false))
     val mcpEnabled: StateFlow<Boolean> = _mcpEnabled
     fun setMcpEnabled(on: Boolean) {
@@ -48,6 +53,15 @@ class Prefs(context: Context) {
 
     private fun localeCurrency(): String =
         runCatching { Currency.getInstance(Locale.getDefault()).currencyCode }.getOrNull()?.takeIf(Money::isValid) ?: "EUR"
+}
+
+class StringSet(private val prefs: SharedPreferences, private val key: String) {
+    private val _values = MutableStateFlow(prefs.getStringSet(key, null).orEmpty().toSet())
+    val values: StateFlow<Set<String>> = _values
+    fun set(value: String, present: Boolean = true) {
+        _values.value = if (present) _values.value + value else _values.value - value
+        prefs.edit { putStringSet(key, _values.value) }
+    }
 }
 
 private fun SharedPreferences.long(key: String) = object : kotlin.properties.ReadWriteProperty<Any, Long> {
