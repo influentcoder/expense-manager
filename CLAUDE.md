@@ -7,6 +7,8 @@ Single-module Android app: Kotlin, Compose, Room 3, no DI framework or navigatio
 - `data/Statement.kt`: decides what each row of a bank statement is. `BankLine` records imported rows; payees are learned from it.
 - `data/Reimbursements.kt`: the only definition of spending (gross, reimbursed, net). `Offset` links money back to expenses; it counts
   on the expense's date.
+- `Person` and `Card`: a null `personId` is the user ("Me"). A card only points to an account and has no balance; `Txn` keeps its own person,
+  so changing a card's holder doesn't change the past. Store at most the last four digits, and never repeat a card number in an error.
 - `mcp/`: `HttpServer` (loopback HTTP) → `McpHandler` (protocol) → `Tools` (what the AI can do); `McpService` hosts them.
 - `ui/`: `Entry` is the state of the add/edit form.
 

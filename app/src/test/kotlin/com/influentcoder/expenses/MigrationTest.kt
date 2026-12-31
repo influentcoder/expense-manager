@@ -94,4 +94,26 @@ class MigrationTest {
         repo.save(Draft(txns.getValue(8).copy(kind = Kind.REIMBURSEMENT, categoryId = 1), offsets = listOf(Offset(8, 7, 250, 250))))
         assertEquals("the balance doesn't change", 9000L, repo.currentBook().balances.single().balance)
     }
+
+    @Test fun `version 4 keeps what is linked to transactions, which are moved to a new table`() = runBlocking {
+        create(
+            4,
+            "INSERT INTO account(id, name, currency, opening) VALUES (1, 'DBS', 'SGD', 10000)",
+            "INSERT INTO category(id, name, emoji, income) VALUES (1, 'Food', '', 0)",
+            "INSERT INTO payee(id, name) VALUES (3, 'Ya Kun')",
+            "INSERT INTO txn(id, kind, date, accountId, amount, categoryId, payeeId, note, viaAi, createdAt, awaiting) VALUES (7, 'EXPENSE', '2026-12-28', 1, 1250, 1, 3, 'Kopi (Anna)', 1, 5, 1), " +
+                "(8, 'REIMBURSEMENT', '2026-12-29', 1, 250, 1, NULL, '', 0, 6, 0)",
+            "INSERT INTO bank_line(accountId, txnId, date, amount, text) VALUES (1, 7, '2026-12-28', -1250, 'KIOSK')",
+            "INSERT INTO reimbursement(reimbursementId, expenseId, received, amount) VALUES (8, 7, 250, 250)",
+        )
+        val repo = Repo(ExpenseDb.open(context).dao(), Prefs(context), CoroutineScope(Dispatchers.Default))
+        val day = LocalDate.of(2026, 12, 28)
+        assertEquals(listOf(Offset(8, 7, 250, 250)), repo.offsets().first())
+        assertEquals(listOf(7L), repo.onStatement(day, day).first())
+        val t = repo.between(day, day).first().single()
+        assertEquals(listOf<Any?>("Kopi (Anna)", true, true, 1L, 3L, 5L, null, null), listOf(t.note, t.viaAi, t.awaiting, t.categoryId, t.payeeId, t.createdAt, t.personId, t.cardId))
+        assertEquals(9000L, repo.currentBook().balances.single().balance)
+        repo.assignNames(repo.namesInNotes().first().map { it to it.name })
+        assertEquals("and so does the conversion", listOf(7L) to 1, repo.onStatement(day, day).first() to repo.offsets().first().size)
+    }
 }

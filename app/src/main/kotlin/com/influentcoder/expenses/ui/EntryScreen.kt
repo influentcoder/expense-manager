@@ -58,7 +58,10 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
@@ -172,12 +175,13 @@ private fun localized(s: String) = s.replace('.', DecimalFormatSymbols.getInstan
 private fun Details(vm: MainViewModel, entry: Entry, book: Book) {
     var editingNote by remember { mutableStateOf(false) }
     var choosingPayee by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
+    Chips {
         if (entry.kind == Kind.REIMBURSEMENT) LinksChip(vm, entry, book)
         if (entry.kind != Kind.TRANSFER) {
             AssistChip({ choosingPayee = true }, { Text(entry.payee.ifEmpty { "Payee" }, maxLines = 1, overflow = TextOverflow.Ellipsis) })
             AccountChip(entry, book)
         }
+        if (book.people.isNotEmpty()) PersonChip(entry, book)
         DateChip(entry)
         AssistChip({ editingNote = true }, { Text(entry.note.ifEmpty { "Note" }, maxLines = 1, overflow = TextOverflow.Ellipsis) })
         if (entry.kind == Kind.EXPENSE && entry.original == null) AwaitingChip(entry)
@@ -186,14 +190,37 @@ private fun Details(vm: MainViewModel, entry: Entry, book: Book) {
     if (editingNote) NoteDialog(entry.note, onDismiss = { editingNote = false }) { entry.note = it; editingNote = false }
 }
 
+/** Wraps where there is room for a second row, and scrolls on small screens. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Chips(content: @Composable () -> Unit) {
+    val spacing = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
+    if (LocalConfiguration.current.screenHeightDp >= 700) FlowRow(Modifier.fillMaxWidth(), spacing) { content() }
+    else Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), spacing) { content() }
+}
+
+@Composable
+private fun PersonChip(entry: Entry, book: Book) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        AssistChip({ open = true }, { Text(book.personName(entry.personId)) }, Modifier.semantics { contentDescription = "Person: ${book.personName(entry.personId)}" })
+        DropdownMenu(open, { open = false }) {
+            (listOf(null) + book.people.map { it.id }).forEach { id -> DropdownMenuItem({ Text(book.personName(id)) }, { entry.pickPerson(id); open = false }) }
+        }
+    }
+}
+
 @Composable
 private fun AccountChip(entry: Entry, book: Book) {
     var open by remember { mutableStateOf(false) }
     Box {
-        AssistChip({ open = true }, { Text(entry.account(book)?.name ?: "Account") })
+        AssistChip({ open = true }, { Text(book.card(entry.cardId)?.label ?: entry.account(book)?.name ?: "Account") })
         DropdownMenu(open, { open = false }) {
             book.activeAccounts.forEach { a ->
                 DropdownMenuItem({ Text(if (a.currency == book.home) a.name else "${a.name} · ${a.currency}") }, { entry.changeAccount(a.id); open = false })
+                book.activeCards.filter { it.accountId == a.id }.forEach { c ->
+                    DropdownMenuItem({ Text("💳 " + c.title(book)) }, { entry.pickCard(c); open = false }, Modifier.padding(start = 16.dp))
+                }
             }
         }
     }

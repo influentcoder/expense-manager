@@ -2,11 +2,14 @@ package com.influentcoder.expenses.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -15,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -48,38 +52,57 @@ import kotlinx.coroutines.flow.map
 private val monthFormat = DateTimeFormatter.ofPattern("MMMM yyyy")
 
 /** One bar of the breakdown; a null [id] stands for uncategorised. */
+/** Which person's transactions to show; [id] is null for the user. */
+class Whose private constructor(private val everyone: Boolean, val id: Long?) {
+    constructor(id: Long?) : this(false, id)
+
+    operator fun contains(t: Txn) = everyone || t.personId == id
+
+    companion object { val Everyone = Whose(true, null) }
+}
+
 private class Slice(val id: Long?, val emoji: String, val name: String, val net: Long)
 
 @Composable
 fun ActivityScreen(vm: MainViewModel, book: Book) {
     var month by remember { mutableStateOf(YearMonth.now()) }
-    var filter by remember(month) { mutableStateOf<Slice?>(null) }
+    var filter by remember(month, vm.byPerson, vm.whose) { mutableStateOf<Slice?>(null) }
     var expanded by remember { mutableStateOf(false) }
     val loaded by remember(month) { vm.repo.between(month.atDay(1), month.atEndOfMonth()) }.collectAsStateWithLifecycle(null)
     val confirmed by remember(month) { vm.repo.onStatement(month.atDay(1), month.atEndOfMonth()).map { it.toSet() } }.collectAsStateWithLifecycle(emptySet())
     val offsets by remember { vm.repo.offsets() }.collectAsStateWithLifecycle(emptyList())
-    val awaiting by remember { vm.repo.awaiting() }.collectAsStateWithLifecycle(emptyList())
+    val allAwaiting by remember { vm.repo.awaiting() }.collectAsStateWithLifecycle(emptyList())
+    val whose = vm.whose
+    val byPerson = vm.byPerson && book.people.isNotEmpty()
+    val awaiting = remember(allAwaiting, whose) { allAwaiting.filter { it in whose } }
     val paidBack = remember(offsets) { offsets.groupBy { it.expenseId }.mapValues { (_, v) -> v.sumOf { it.amount } } }
     var showAwaiting by remember { mutableStateOf(false) }
     if (showAwaiting) return AwaitingScreen(vm, awaiting, offsets, book) { showAwaiting = false }
-    val txns = loaded ?: return Column { MonthHeader(month) { month = it } }
+    val everything = loaded ?: return Column { MonthHeader(month) { month = it } }
+    val txns = remember(everything, whose) { everything.filter { it in whose } }
+    fun group(t: Txn): Long? = if (byPerson) t.personId ?: 0 else book.topOf(t.categoryId)?.id
 
     val spending = remember(txns, book, offsets) { book.spending(txns, offsets) }
     val spent = remember(spending) { SpendingSum.of(spending) }
     val income = remember(txns, book) { Sum.of(txns.filter { it.kind == Kind.INCOME }, book::homeAmount) }
-    val slices = remember(spending) {
-        spending.groupBy { book.topOf(it.txn.categoryId) }
-            .map { (c, v) -> Slice(c?.id, c?.emoji ?: "❔", c?.name ?: "Uncategorised", SpendingSum.of(v).net) }
+    val slices = remember(spending, byPerson) {
+        spending.groupBy { group(it.txn) }
+            .map { (id, v) ->
+                val net = SpendingSum.of(v).net
+                if (byPerson) Slice(id, "👤", book.personName(id), net)
+                else book.category(id).let { Slice(id, it?.emoji ?: "❔", it?.name ?: "Uncategorised", net) }
+            }
             .sortedByDescending { it.net }
     }
     val days = remember(spending, filter) {
         val f = filter
-        val shown = if (f == null) txns else spending.map { it.txn }.filter { book.topOf(it.categoryId)?.id == f.id }
+        val shown = if (f == null) txns else spending.map { it.txn }.filter { group(it) == f.id }
         shown.groupBy { it.date }.toList()
     }
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         item(key = "month") { MonthHeader(month) { month = it } }
+        if (book.people.isNotEmpty()) item(key = "people") { People(vm, book) }
         item(key = "totals") {
             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp), Arrangement.SpaceBetween, Alignment.Bottom) {
                 Column {
@@ -110,6 +133,18 @@ fun ActivityScreen(vm: MainViewModel, book: Book) {
         days.forEach { (day, list) ->
             item(key = day.toString(), contentType = "day") { SectionLabel(dayLabel(day), Modifier.padding(start = 20.dp, top = 12.dp)) }
             items(list, key = { it.id }, contentType = { "txn" }) { t -> TxnRow(t, book, t.id in confirmed, paidBack[t.id]) { vm.edit(t) } }
+        }
+    }
+}
+
+@Composable
+private fun People(vm: MainViewModel, book: Book) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp), Arrangement.spacedBy(8.dp)) {
+        FilterChip(vm.byPerson, { vm.byPerson = !vm.byPerson }, { Text("By person") })
+        Spacer(Modifier.width(8.dp))
+        FilterChip(vm.whose === Whose.Everyone, { vm.whose = Whose.Everyone }, { Text("Everyone") })
+        (listOf(null) + book.people.map { it.id }).forEach { id ->
+            FilterChip(vm.whose !== Whose.Everyone && vm.whose.id == id, { vm.whose = Whose(id) }, { Text(book.personName(id)) })
         }
     }
 }
@@ -154,7 +189,8 @@ fun TxnRow(t: Txn, book: Book, confirmed: Boolean, paidBack: Long?, onClick: () 
         "Money back".takeIf { t.kind == Kind.REIMBURSEMENT },
         category?.name?.takeIf { it != title },
         t.note.takeIf { payee != null && it.isNotEmpty() },
-        if (to != null) "${account.name} → ${to.name}" else account.name,
+        if (to != null) "${account.name} → ${to.name}" else book.card(t.cardId)?.label ?: account.name,
+        book.person(t.personId)?.name,
         if (confirmed) "✓ bank" else "added by AI".takeIf { t.viaAi },
     ).joinToString(" · ")
     Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 20.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {

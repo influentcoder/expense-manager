@@ -49,6 +49,30 @@ data class Payee(
 /** The category ids are the ones last used with this payee. */
 data class PayeeInfo(@Embedded val payee: Payee, val uses: Int, val expenseCategoryId: Long?, val incomeCategoryId: Long?)
 
+/** Someone other than the user who spends or earns. The user has no row: wherever a person is optional, null is them. */
+@Entity(tableName = "person", indices = [Index("name", unique = true)])
+data class Person(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    @ColumnInfo(collate = ColumnInfo.NOCASE) val name: String,
+)
+
+/** A payment card. The money is in its account, which several cards can share; a card has no balance of its own. */
+@Entity(
+    tableName = "card",
+    foreignKeys = [ForeignKey(Account::class, ["id"], ["accountId"]), ForeignKey(Person::class, ["id"], ["personId"])],
+    indices = [Index("accountId"), Index("personId")],
+)
+data class Card(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val accountId: Long,
+    /** Whoever carries it; null for the user. */
+    val personId: Long? = null,
+    val label: String,
+    /** The last four digits, or empty. Never more of the number. */
+    val last4: String = "",
+    @ColumnInfo(defaultValue = "0") val archived: Boolean = false,
+)
+
 @Entity(
     tableName = "txn",
     foreignKeys = [
@@ -56,8 +80,10 @@ data class PayeeInfo(@Embedded val payee: Payee, val uses: Int, val expenseCateg
         ForeignKey(Account::class, ["id"], ["toAccountId"]),
         ForeignKey(Category::class, ["id"], ["categoryId"]),
         ForeignKey(Payee::class, ["id"], ["payeeId"]),
+        ForeignKey(Person::class, ["id"], ["personId"]),
+        ForeignKey(Card::class, ["id"], ["cardId"]),
     ],
-    indices = [Index("date"), Index("accountId"), Index("toAccountId"), Index("categoryId"), Index("payeeId")],
+    indices = [Index("date"), Index("accountId"), Index("toAccountId"), Index("categoryId"), Index("payeeId"), Index("personId"), Index("cardId")],
 )
 data class Txn(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -80,6 +106,10 @@ data class Txn(
     val createdAt: Long = System.currentTimeMillis(),
     /** Expenses only: someone is expected to pay this back. Stays set once they have. */
     @ColumnInfo(defaultValue = "0") val awaiting: Boolean = false,
+    /** Who spent or received it; null for the user. Comes from the card, but is kept here, as it can be someone else. */
+    val personId: Long? = null,
+    /** A card of the account [accountId]. */
+    val cardId: Long? = null,
 ) {
     /** What this adds to the balance of an account, in its currency; null if it isn't involved. */
     fun effectOn(account: Long): Long? = when {

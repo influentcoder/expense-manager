@@ -2,10 +2,10 @@ package com.influentcoder.expenses.data
 
 import kotlin.math.min
 
-/** Spending in home currency. What came back counts against the expense it was for, whenever it arrived. */
+/** Spending in a single currency. What came back counts against the expense it was for, whenever it arrived. */
 class Spending(val txn: Txn, val gross: Long?, val reimbursed: Long?)
 
-/** Totals in home currency, with the number of items left out for want of an exchange rate. */
+/** Totals, with the number of items left out for want of an exchange rate. */
 data class SpendingSum(val gross: Long, val reimbursed: Long, val unconverted: Int) {
     val net: Long get() = gross - reimbursed
 
@@ -20,16 +20,15 @@ data class SpendingSum(val gross: Long, val reimbursed: Long, val unconverted: I
 /**
  * The spending of the period [txns] cover; the only definition of it, for the UI and the AI tools alike.
  * [offsets] must include those from reimbursements outside the period. The part of a reimbursement that
- * isn't linked to an expense counts on its own, in its own category and on its own date.
+ * isn't linked to an expense counts on its own, in its own category, for its own person and on its own date.
  */
-fun Book.spending(txns: List<Txn>, offsets: List<Offset>): List<Spending> {
+fun Book.spending(txns: List<Txn>, offsets: List<Offset>, currency: String = home): List<Spending> {
     val byExpense = offsets.groupBy { it.expenseId }
     val byReimbursement = offsets.groupBy { it.reimbursementId }
-    fun home(t: Txn, amount: Long) = account(t.accountId)?.let { convert(amount, it.currency, home, t.date) }
     return txns.mapNotNull { t ->
         when (t.kind) {
-            Kind.EXPENSE -> Spending(t, home(t, t.amount), home(t, byExpense[t.id].orEmpty().sumOf { it.amount }))
-            Kind.REIMBURSEMENT -> (t.amount - byReimbursement[t.id].orEmpty().sumOf { it.received }).takeIf { it > 0 }?.let { Spending(t, 0, home(t, it)) }
+            Kind.EXPENSE -> Spending(t, amountIn(currency, t), amountIn(currency, t, byExpense[t.id].orEmpty().sumOf { it.amount }))
+            Kind.REIMBURSEMENT -> (t.amount - byReimbursement[t.id].orEmpty().sumOf { it.received }).takeIf { it > 0 }?.let { Spending(t, 0, amountIn(currency, t, it)) }
             Kind.INCOME, Kind.TRANSFER -> null
         }
     }

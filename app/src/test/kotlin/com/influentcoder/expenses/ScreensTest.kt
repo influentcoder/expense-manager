@@ -16,6 +16,7 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import com.github.takahirom.roborazzi.captureRoboImage
+import com.influentcoder.expenses.data.Card
 import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.Txn
 import com.influentcoder.expenses.ui.ExpensesTheme
@@ -245,5 +246,69 @@ class ScreensTest {
         compose.onNodeWithContentDescription("Save").assertIsDisplayed()
         compose.onNodeWithText("Food").assertIsDisplayed()
         shot("add-small")
+    }
+
+    private suspend fun people() {
+        vm.repo.sampleData()
+        val anna = vm.repo.savePerson(null, "Anna")
+        vm.repo.save(Card(accountId = 1, label = "My Visa", last4 = "1111"))
+        vm.repo.save(Card(accountId = 1, personId = anna, label = "Anna's Visa", last4 = "2222"))
+    }
+
+    @Test fun `a card fills in its holder, who can be changed`() {
+        runBlocking { people() }
+        show()
+        val before = all().size
+        type("8")
+        tap("Bank")
+        await("2222")
+        shot("card-menu")
+        compose.onNodeWithText("2222", substring = true).performClick()
+        await("Anna's Visa")
+        compose.onNodeWithContentDescription("Person: Anna").assertIsDisplayed()
+        shot("add-card")
+        compose.onNodeWithContentDescription("Save").performClick()
+        awaitCount(before + 1)
+        val t = all().maxBy { it.id }
+        val book = runBlocking { vm.repo.currentBook() }
+        assertEquals("Anna's Visa" to "Anna", book.card(t.cardId)?.label to book.personName(t.personId))
+
+        compose.onNodeWithText("Activity").performClick()
+        tap("By person")
+        await("👤")
+        shot("activity-people")
+        compose.onNodeWithText("Settings").performClick()
+        tap("People and cards")
+        await("Add card")
+        shot("people")
+    }
+
+    @Test fun `names in notes are previewed, then applied, and undo brings them back`() {
+        runBlocking {
+            vm.repo.sampleData()
+            listOf("Shoes (Anna)", "Lunch (Anna)", "Tickets (2)").forEach { vm.repo.save(Txn(kind = Kind.EXPENSE, date = LocalDate.now(), accountId = 1, amount = 500, note = it)) }
+        }
+        val before = all().toSet()
+        show()
+        compose.onNodeWithText("Settings").performClick()
+        tap("People and cards")
+        tap("Names in notes")
+        await("New: Anna")
+        shot("names")
+        assertEquals(before, all().toSet())
+        tap("Apply to 2 transactions")
+        compose.waitUntil(5_000) { compose.waitForIdle(); all().count { it.personId != null } == 2 }
+        assertEquals(setOf("Shoes", "Lunch"), all().filter { it.personId != null }.map { it.note }.toSet())
+        tap("Undo")
+        compose.waitUntil(5_000) { compose.waitForIdle(); all().toSet() == before }
+    }
+
+    @Test @Config(qualifiers = "w360dp-h640dp-xhdpi") fun `people fit a small phone`() {
+        runBlocking { people() }
+        show()
+        type("5")
+        compose.onNodeWithContentDescription("Save").assertIsDisplayed()
+        compose.onNodeWithText("Food").assertIsDisplayed()
+        shot("people-small")
     }
 }

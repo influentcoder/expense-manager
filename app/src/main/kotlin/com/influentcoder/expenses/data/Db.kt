@@ -71,6 +71,54 @@ abstract class ExpenseDao {
     @Update abstract suspend fun update(p: Payee)
     @Insert(onConflict = OnConflictStrategy.REPLACE) abstract suspend fun putRates(r: List<Rate>)
 
+    @Query("SELECT * FROM person ORDER BY name")
+    abstract fun people(): Flow<List<Person>>
+
+    @Query("SELECT * FROM card ORDER BY accountId, id")
+    abstract fun cards(): Flow<List<Card>>
+
+    @Insert abstract suspend fun insert(p: Person): Long
+    @Update abstract suspend fun update(p: Person)
+    @Insert abstract suspend fun insert(c: Card): Long
+    @Update abstract suspend fun update(c: Card)
+
+    @Query("UPDATE txn SET personId = :to WHERE personId = :from")
+    abstract suspend fun moveTxns(from: Long, to: Long?)
+
+    @Query("UPDATE card SET personId = :to WHERE personId = :from")
+    abstract suspend fun moveCards(from: Long, to: Long?)
+
+    @Query("DELETE FROM person WHERE id = :id")
+    abstract suspend fun deletePerson(id: Long)
+
+    @Transaction
+    open suspend fun mergePerson(from: Long, into: Long?) {
+        moveTxns(from, into)
+        moveCards(from, into)
+        deletePerson(from)
+    }
+
+    @Query("SELECT EXISTS(SELECT 1 FROM txn WHERE personId = :id) OR EXISTS(SELECT 1 FROM card WHERE personId = :id)")
+    abstract suspend fun personInUse(id: Long): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM txn WHERE cardId = :id)")
+    abstract suspend fun cardInUse(id: Long): Boolean
+
+    @Query("DELETE FROM card WHERE id = :id")
+    abstract suspend fun deleteCard(id: Long)
+
+    @Query("SELECT * FROM txn WHERE note LIKE '%(%)' OR note LIKE '%(%) ' ORDER BY date DESC, id DESC")
+    abstract fun notesInBrackets(): Flow<List<Txn>>
+
+    /** Saves [txns] for the people named at the same position, null being the user. Returns the people it had to create. */
+    @Transaction
+    open suspend fun assign(txns: List<Txn>, names: List<String?>): List<Long> {
+        val ids = people().first().associateTo(HashMap()) { it.name.lowercase() to it.id }
+        val created = ArrayList<Long>()
+        upsert(txns.zip(names) { t, name -> t.copy(personId = name?.let { n -> ids.getOrPut(n.lowercase()) { insert(Person(name = n)).also(created::add) } }) })
+        return created
+    }
+
     /**
      * Saves transactions along with what comes with them, by position: the name of a payee to create, the expenses it
      * reimburses (null leaves those as they are), and, if [lines] isn't empty, the statement row behind it.
@@ -182,9 +230,9 @@ class Deleted(val txns: List<Txn>, val lines: List<BankLine>, val offsets: List<
 class PayeeOnStatement(val text: String, val payeeId: Long)
 
 @Database(
-    entities = [Account::class, Category::class, Payee::class, Txn::class, BankLine::class, Offset::class, Rate::class],
-    version = 4,
-    autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3), AutoMigration(from = 3, to = 4)],
+    entities = [Account::class, Category::class, Payee::class, Person::class, Card::class, Txn::class, BankLine::class, Offset::class, Rate::class],
+    version = 5,
+    autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3), AutoMigration(from = 3, to = 4), AutoMigration(from = 4, to = 5)],
 )
 @ColumnTypeConverters(Converters::class)
 abstract class ExpenseDb : RoomDatabase() {

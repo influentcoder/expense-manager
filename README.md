@@ -7,6 +7,7 @@ Everything stays on the phone, and an AI assistant on the same phone can work wi
 - Purchases in a foreign currency, converted at the day's rate or at the amount you were actually charged
 - Payees that remember their usual category
 - Money back for shared or refunded expenses, which lowers spending instead of counting as income, and a list of what is still owed
+- People, and cards that share an account, to see who spent what on one credit card bill
 - Bank statements matched with what you entered, through an AI assistant
 - Categories with one level of sub-categories, all editable
 - Monthly breakdown by category
@@ -30,7 +31,7 @@ Any other MCP client that speaks Streamable HTTP works too, with the same URL an
 | `add_transactions`, `update_transactions`, `delete_transactions` | One or many, all or nothing |
 | `import_statement` | Preview, then import or reconcile a bank statement |
 | `list_payees`, `rename_payee` | Look up, rename and merge |
-| `save_account`, `save_category` | Create, rename, archive |
+| `save_account`, `save_category`, `save_person`, `save_card` | Create, rename, archive |
 | `query` | Read-only SQL for anything else |
 
 To import a statement, give the assistant the PDF or CSV ("import ~/storage/downloads/statement.pdf into DBS"). It reads

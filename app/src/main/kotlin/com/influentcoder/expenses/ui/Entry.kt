@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.influentcoder.expenses.data.Account
 import com.influentcoder.expenses.data.Book
+import com.influentcoder.expenses.data.Card
 import com.influentcoder.expenses.data.Draft
 import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.Money
@@ -23,6 +24,15 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
     var kind by mutableStateOf(original?.kind ?: Kind.EXPENSE)
     var accountId by mutableStateOf(original?.accountId ?: lastAccount)
     var toAccountId by mutableStateOf(original?.toAccountId)
+    var cardId by mutableStateOf(original?.cardId)
+        private set
+
+    /** Null for the user. */
+    var personId by mutableStateOf(original?.personId)
+        private set
+
+    /** True while the person is the card's holder, not one that was picked. */
+    private var personFromCard = false
     var categoryId by mutableStateOf(original?.categoryId)
         private set
     var payee by mutableStateOf("")
@@ -63,6 +73,7 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
         if (loaded || t == null) return
         loaded = true
         payee = book.payee(t.payeeId)?.name ?: ""
+        personFromCard = book.card(t.cardId)?.let { it.personId == t.personId } ?: false
         val currency = book.account(t.accountId)?.currency ?: return
         amount = text(t.origAmount ?: t.amount, t.origCurrency ?: currency)
         second = when {
@@ -153,12 +164,32 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
     fun changeKind(k: Kind, book: Book) {
         if (k == kind) return
         kind = k
+        if (k == Kind.TRANSFER) dropCard()
         categoryId = null
         guessCategory(book)
         resetSecond()
     }
 
+    /** The card decides the account and the person, who can still be changed. */
+    fun pickCard(card: Card) {
+        changeAccount(card.accountId)
+        cardId = card.id
+        personId = card.personId
+        personFromCard = true
+    }
+
+    fun pickPerson(id: Long?) {
+        personId = id
+        personFromCard = false
+    }
+
+    private fun dropCard() {
+        cardId = null
+        if (personFromCard) pickPerson(null)
+    }
+
     fun changeAccount(id: Long) {
+        dropCard()
         accountId = id
         if (toAccountId == id) toAccountId = null
         resetSecond()
@@ -191,7 +222,7 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
         val entered = minor(book).takeIf { it > 0 } ?: return null
         val converted = if (secondCurrency(book) != null) secondMinor(book)?.takeIf { it > 0 } ?: return null else null
         val base = original ?: Txn(kind = kind, date = LocalDate.now(), accountId = 0, amount = 0)
-        val t = base.copy(kind = kind, date = date ?: LocalDate.now(), accountId = account.id, note = note, awaiting = awaiting && kind == Kind.EXPENSE)
+        val t = base.copy(kind = kind, date = date ?: LocalDate.now(), accountId = account.id, note = note, awaiting = awaiting && kind == Kind.EXPENSE, personId = personId, cardId = cardId?.takeIf { book.card(it)?.accountId == account.id })
         if (kind == Kind.TRANSFER) {
             val to = book.account(toAccountId)?.takeIf { it.id != account.id } ?: return null
             return t.copy(amount = entered, toAccountId = to.id, toAmount = converted ?: entered, categoryId = null)
@@ -208,6 +239,7 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
         fun paidBack(expense: Txn, outstanding: Long, book: Book, account: Long) = Entry(lastAccount = account).apply {
             changeKind(Kind.REIMBURSEMENT, book)
             changeLinks(listOf(Link(expense, outstanding)), book)
+            pickPerson(expense.personId)
         }
 
         fun append(old: String, key: Char, decimals: Int): String = when {

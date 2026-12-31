@@ -89,6 +89,10 @@ class MainViewModel(val repo: Repo) : ViewModel() {
         private set
     val snackbar = SnackbarHostState()
 
+    /** How Activity is shown; kept here so that it survives opening a transaction. */
+    var whose by mutableStateOf(Whose.Everyone)
+    var byPerson by mutableStateOf(false)
+
     fun open(t: Tab) {
         edited = null
         tab = t

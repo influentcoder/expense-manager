@@ -25,7 +25,13 @@ class StatementRow(
     val isNew: Boolean = false,
     /** Money that came back for something spent, rather than income. */
     val reimbursement: Boolean = false,
-)
+    val cardId: Long? = null,
+    /** Set when it was said who it was; otherwise it is the card's holder. */
+    val person: Who? = null,
+) {
+    /** A person, null being the user. */
+    class Who(val id: Long?)
+}
 
 enum class RowStatus { ALREADY_IMPORTED, MATCHED, NEW, NEEDS_DECISION }
 
@@ -95,7 +101,7 @@ class StatementMatcher(
             val conflicts = free.filter { fit(r, it)?.conflict == true }
             val otherSides = if (r.otherAccountId == null && !r.reimbursement) free.filter { mayBeOtherSide(r, it) } else emptyList()
             plans[i] = when {
-                conflicts.isNotEmpty() -> RowPlan(r, RowStatus.NEEDS_DECISION, reason = "The amount matches, but the payee is different", candidates = conflicts)
+                conflicts.isNotEmpty() -> RowPlan(r, RowStatus.NEEDS_DECISION, reason = "The amount matches, but the payee or the card is different", candidates = conflicts)
                 otherSides.isNotEmpty() -> RowPlan(r, RowStatus.NEEDS_DECISION, reason = "May be a transfer: another account has the opposite amount", candidates = otherSides)
                 else -> create(r)
             }
@@ -130,10 +136,11 @@ class StatementMatcher(
         val payee = book.payee(t.payeeId)?.name
         val named = (rowPayee != null && rowPayee.equals(payee, true)) ||
             words(r.text + " " + rowPayee.orEmpty()).any { it in words(payee.orEmpty() + " " + t.note) }
-        val conflict = !named && payee != null && (rowPayee != null || r.otherAccountId != null)
+        val otherCard = r.cardId != null && t.cardId != null && r.cardId != t.cardId
+        val conflict = otherCard || !named && payee != null && (rowPayee != null || r.otherAccountId != null)
         val days = abs(ChronoUnit.DAYS.between(t.date, r.date)).toInt()
         if (days > if (named || transfer || r.otherAccountId != null) 7 else 3) return null
-        return Fit(conflict, (if (named) 0 else 100) + (if (exact) 0 else 50) + days)
+        return Fit(conflict, (if (named) 0 else 100) + (if (exact) 0 else 50) + (if (personOf(r) == t.personId || t.cardId != null) 0 else 10) + days)
     }
 
     /** True when [t] is [r]'s transfer as seen, so far only, by the other account. */
@@ -144,18 +151,25 @@ class StatementMatcher(
         t.accountId != account.id && t.kind == (if (r.amount < 0) Kind.INCOME else Kind.EXPENSE) && t.amount == abs(r.amount) &&
             currency(t.accountId) == account.currency && abs(ChronoUnit.DAYS.between(t.date, r.date)) <= 3
 
+    private fun personOf(r: StatementRow): Long? = if (r.person != null) r.person.id else book.card(r.cardId)?.personId
+
     private fun ownLeg(t: Txn): Long? = t.effectOn(account.id)
 
     private fun create(r: StatementRow): RowPlan {
         val kind = if (r.amount < 0) Kind.EXPENSE else if (r.reimbursement) Kind.REIMBURSEMENT else Kind.INCOME
-        val base = Txn(kind = kind, date = r.date, accountId = account.id, amount = abs(r.amount), viaAi = true)
+        val base = Txn(kind = kind, date = r.date, accountId = account.id, amount = abs(r.amount), viaAi = true, cardId = r.cardId, personId = personOf(r))
         if (r.otherAccountId != null) return RowPlan(r, RowStatus.NEW, Draft(transfer(r, base, null)))
         val payee = payeeOf(r)
         return RowPlan(r, RowStatus.NEW, fill(r, if (payee == null) base.copy(note = r.text.trim()) else base))
     }
 
     /** What was entered by hand stays, except for the amount, which the bank knows best. */
-    private fun merge(r: StatementRow, t: Txn): Draft {
+    private fun merge(r: StatementRow, entered: Txn): Draft {
+        val fromCard = r.cardId != null && entered.cardId == null && entered.accountId == account.id
+        val t = entered.copy(
+            cardId = if (fromCard) r.cardId else entered.cardId,
+            personId = entered.personId ?: if (fromCard || r.person != null) personOf(r) else null,
+        )
         val amount = abs(r.amount)
         if (t.kind != Kind.TRANSFER) return if (r.otherAccountId == null) fill(r, t.copy(amount = amount)) else Draft(transfer(r, t, t.amount.takeIf { isOtherSide(r, t) }))
         val sameCurrency = currency(t.accountId) == currency(t.toAccountId)
@@ -181,8 +195,9 @@ class StatementMatcher(
         val amount = abs(r.amount)
         val otherAmount = if (other.currency == account.currency) amount else known ?: r.otherAmount
             ?: requireNotNull(book.convert(amount, account.currency, other.currency, r.date)) { "No ${account.currency}-${other.currency} exchange rate; give other_amount" }
-        return if (r.amount < 0) t.copy(kind = Kind.TRANSFER, accountId = account.id, amount = amount, toAccountId = other.id, toAmount = otherAmount)
+        val transfer = if (r.amount < 0) t.copy(kind = Kind.TRANSFER, accountId = account.id, amount = amount, toAccountId = other.id, toAmount = otherAmount)
         else t.copy(kind = Kind.TRANSFER, accountId = other.id, amount = otherAmount, toAccountId = account.id, toAmount = amount)
+        return transfer.copy(cardId = transfer.cardId?.takeIf { book.card(it)?.accountId == transfer.accountId })
     }
 
     private fun payeeOf(r: StatementRow): String? = if (r.otherAccountId != null) null else r.payee?.trim()?.ifEmpty { null }

@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -24,7 +25,12 @@ class Draft(val txn: Txn, val payee: String? = null, val offsets: List<Offset>? 
 class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope) {
     private val fresh: Flow<Book> = flow {
         dao.seed(Seed.accounts(prefs.home.value), Seed.categories)
-        emitAll(combine(prefs.home, dao.accounts(), dao.categories(), dao.rates(), dao.payees(), ::Book))
+        val others = combine(dao.payees(), dao.people(), dao.cards(), ::Triple)
+        emitAll(
+            combine(prefs.home, dao.accounts(), dao.categories(), dao.rates(), others) { home, accounts, categories, rates, (payees, people, cards) ->
+                Book(home, accounts, categories, rates, payees, people, cards)
+            },
+        )
     }.flowOn(Dispatchers.Default)
 
     /** Held from reading the book to writing, so that two writers can't both create the same payee or account. */
@@ -197,6 +203,79 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         require(it.length <= 100) { "Payee name is too long" }
     }
 
+    /** Adds a person, or renames the one with [id]. Given the name of another one, or "Me", merges into that. Returns the id that remains, null for the user. */
+    suspend fun savePerson(id: Long?, newName: String): Long? = writing.withLock {
+        val book = currentBook()
+        require(id == null || book.person(id) != null) { "No person with id $id" }
+        val name = personName(newName)
+        val me = name.equals(Book.ME, true)
+        val other = book.people.find { it.name.equals(name, true) }
+        if (id == null) {
+            require(!me && other == null) { "${other?.name ?: Book.ME} already exists" }
+            return dao.insert(Person(name = name))
+        }
+        if (me || (other != null && other.id != id)) {
+            dao.mergePerson(from = id, into = other?.id)
+            return other?.id
+        }
+        dao.update(Person(id, name))
+        id
+    }
+
+    suspend fun deletePerson(id: Long): Unit = writing.withLock {
+        val person = requireNotNull(currentBook().person(id)) { "No person with id $id" }
+        require(!dao.personInUse(id)) { "${person.name} has transactions or cards, so they can't be deleted; rename them to another person to merge them" }
+        dao.deletePerson(id)
+    }
+
+    private fun personName(raw: String): String = raw.trim().replace(Regex("\\s+"), " ").also {
+        require(it.isNotEmpty()) { "Person name is empty" }
+        require(it.length <= 60) { "Person name is too long" }
+    }
+
+    suspend fun save(c: Card): Long = writing.withLock {
+        val book = currentBook()
+        val card = c.copy(label = c.label.trim(), last4 = c.last4.trim())
+        require(card.label.isNotEmpty()) { "Card label is empty" }
+        // Not a word about what was entered: it may well be a whole card number.
+        require(card.last4.isEmpty() || (card.last4.length == 4 && card.last4.all { it in '0'..'9' })) { "Give only the last four digits of the card" }
+        require(card.label.count(Char::isDigit) <= 6) { "A card number doesn't belong in the label; give the last four digits separately" }
+        requireNotNull(book.account(card.accountId)) { "No account with id ${card.accountId}" }
+        require(card.personId == null || book.person(card.personId) != null) { "No person with id ${card.personId}" }
+        require(book.cards.none { it.id != card.id && it.label.equals(card.label, true) }) { "A card named ${card.label} already exists" }
+        if (card.id == 0L) return@withLock dao.insert(card)
+        val old = requireNotNull(book.card(card.id)) { "No card with id ${card.id}" }
+        require(old.accountId == card.accountId || !dao.cardInUse(card.id)) { "${old.label} has transactions, so it can't move to another account" }
+        dao.update(card)
+        card.id
+    }
+
+    suspend fun deleteCard(id: Long): Unit = writing.withLock {
+        val card = requireNotNull(currentBook().card(id)) { "No card with id $id" }
+        require(!dao.cardInUse(id)) { "${card.label} has transactions, so it can't be deleted; archive it instead" }
+        dao.deleteCard(id)
+    }
+
+    /** Transactions whose note ends in a name in brackets, for as long as there are any. */
+    fun namesInNotes(): Flow<List<NameInNotes>> = dao.notesInBrackets().map(NameInNotes::find)
+
+    /**
+     * Applies what the user picked from [namesInNotes]: transactions as they were shown, and who they become, null being
+     * the user. All or nothing; refused if one changed in the meantime. Returns the ids of the people it created.
+     */
+    suspend fun assignNames(picked: List<Pair<NameInNotes, String?>>): List<Long> = writing.withLock {
+        val changes = picked.flatMap { (found, person) -> found.txns.map { it to person?.let(::personName)?.takeIf { p -> !p.equals(Book.ME, true) } } }
+        val now = find(changes.map { it.first.id })
+        require(changes.all { (t, _) -> now[t.id] == t }) { "Some of these transactions have changed; look at the preview again" }
+        dao.assign(changes.map { (t, _) -> t.copy(note = NameInNotes.strip(t.note)) }, changes.map { it.second })
+    }
+
+    /** Takes back [assignNames]. */
+    suspend fun restoreNames(picked: List<NameInNotes>, created: List<Long>) {
+        save(picked.flatMap { it.txns }.map { Draft(it) })
+        created.forEach { deletePerson(it) }
+    }
+
     suspend fun save(a: Account): Long = writing.withLock {
         val book = currentBook()
         val account = a.copy(name = a.name.trim())
@@ -236,6 +315,11 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
     private fun validate(t: Txn, book: Book): Txn {
         val account = requireNotNull(book.account(t.accountId)) { "No account with id ${t.accountId}" }
         require(t.amount > 0) { "Amount must be greater than zero" }
+        require(t.personId == null || book.person(t.personId) != null) { "No person with id ${t.personId}" }
+        t.cardId?.let {
+            val card = requireNotNull(book.card(it)) { "No card with id $it" }
+            require(card.accountId == t.accountId) { "${card.label} is a card of ${book.account(card.accountId)?.name}, not of ${account.name}" }
+        }
         if (t.kind == Kind.TRANSFER) {
             val to = requireNotNull(book.account(t.toAccountId)) { "A transfer needs a destination account" }
             require(to.id != account.id) { "A transfer needs two different accounts" }

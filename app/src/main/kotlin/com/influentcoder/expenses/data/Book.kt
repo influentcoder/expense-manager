@@ -10,6 +10,9 @@ class Book(
     rates: List<Rate> = emptyList(),
     /** Most used first. */
     val payees: List<PayeeInfo> = emptyList(),
+    /** Everyone but the user. */
+    val people: List<Person> = emptyList(),
+    val cards: List<Card> = emptyList(),
 ) {
     val accounts: List<Account> = balances.map { it.account }
     val activeAccounts: List<Account> = accounts.filter { !it.archived }
@@ -24,6 +27,16 @@ class Book(
 
     fun account(id: Long?): Account? = accountById[id]
     fun category(id: Long?): Category? = categoryById[id]
+    private val personById = people.associateBy { it.id }
+    private val cardById = cards.associateBy { it.id }
+
+    /** Cards that can be paid with, in the order of their accounts. */
+    val activeCards: List<Card> = cards.filter { !it.archived && accountById[it.accountId]?.archived == false }
+
+    fun person(id: Long?): Person? = personById[id]
+    fun personName(id: Long?): String = person(id)?.name ?: ME
+    fun card(id: Long?): Card? = cardById[id]
+
     fun payee(id: Long?): Payee? = payeeById[id]?.payee
     fun payee(name: String): PayeeInfo? = payeeByName[name.trim().lowercase()]
 
@@ -62,10 +75,16 @@ class Book(
         return rate(from, to, day)?.let { Money.convert(minor, from, to, it) }
     }
 
-    fun homeAmount(t: Txn): Long? = account(t.accountId)?.let { convert(t.amount, it.currency, home, t.date) }
+    fun homeAmount(t: Txn): Long? = amountIn(home, t)
+    fun amountIn(currency: String, t: Txn, amount: Long = t.amount): Long? = account(t.accountId)?.let { convert(amount, it.currency, currency, t.date) }
 
     fun totalBalance(day: LocalDate): Sum = Sum.of(balances.filter { !it.account.archived }) {
         convert(it.balance, it.account.currency, home, day)
+    }
+
+    companion object {
+        /** What the user is called among the people. */
+        const val ME = "Me"
     }
 }
 
