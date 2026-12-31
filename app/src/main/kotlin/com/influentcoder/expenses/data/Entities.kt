@@ -17,9 +17,25 @@ data class Account(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val name: String,
     val currency: String,
-    /** Balance before the first recorded transaction, in minor units. */
+    /** Balance at the start of [openingDate], in minor units. */
     val opening: Long = 0,
     @ColumnInfo(defaultValue = "0") val archived: Boolean = false,
+    /** Null while unknown. What happened before this day may be part of [opening] already. */
+    val openingDate: LocalDate? = null,
+)
+
+/** What the bank says the balance was at the end of [date], to compare the ledger with. */
+@Entity(
+    tableName = "checkpoint",
+    foreignKeys = [ForeignKey(Account::class, ["id"], ["accountId"])],
+    indices = [Index("accountId", "date", unique = true)],
+)
+data class Checkpoint(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val accountId: Long,
+    val date: LocalDate,
+    /** Without what was pending; negative if money was owed. */
+    val balance: Long,
 )
 
 data class AccountBalance(@Embedded val account: Account, val balance: Long)

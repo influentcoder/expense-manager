@@ -14,6 +14,9 @@ import androidx.room3.Transaction
 import androidx.room3.ColumnTypeConverters
 import androidx.room3.Update
 import androidx.room3.Upsert
+import androidx.room3.migration.AutoMigrationSpec
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.execSQL
 import androidx.sqlite.driver.AndroidSQLiteDriver
 import java.time.LocalDate
 import kotlinx.coroutines.flow.Flow
@@ -57,8 +60,29 @@ abstract class ExpenseDao {
     @Query("SELECT * FROM txn WHERE id IN (:ids)")
     abstract suspend fun txns(ids: List<Long>): List<Txn>
 
-    @Query("SELECT EXISTS(SELECT 1 FROM txn WHERE accountId = :id OR toAccountId = :id)")
+    @Query("SELECT EXISTS(SELECT 1 FROM txn WHERE accountId = :id OR toAccountId = :id) OR EXISTS(SELECT 1 FROM checkpoint WHERE accountId = :id)")
     abstract suspend fun accountInUse(id: Long): Boolean
+
+    @Query("SELECT MIN(date) FROM txn WHERE accountId = :id OR toAccountId = :id")
+    abstract suspend fun firstDay(id: Long): LocalDate?
+
+    @Query("SELECT * FROM txn WHERE accountId = :id OR toAccountId = :id")
+    abstract fun ofAccount(id: Long): Flow<List<Txn>>
+
+    /** When the bank booked what is on its statements. */
+    @Query("SELECT txnId, date FROM bank_line WHERE accountId = :account AND pending = 0")
+    abstract fun booked(account: Long): Flow<List<Booked>>
+
+    @Query("SELECT * FROM checkpoint ORDER BY date")
+    abstract fun checkpoints(): Flow<List<Checkpoint>>
+
+    @Query("SELECT id FROM checkpoint WHERE accountId = :account AND date = :date")
+    abstract suspend fun checkpointOn(account: Long, date: LocalDate): Long?
+
+    @Upsert abstract suspend fun upsert(c: Checkpoint): Long
+
+    @Query("DELETE FROM checkpoint WHERE id = :id")
+    abstract suspend fun deleteCheckpoint(id: Long)
 
     @Query("SELECT COUNT(*) FROM account")
     abstract suspend fun accountCount(): Int
@@ -278,14 +302,23 @@ class Saved(val ids: List<Long>, val batchId: Long?)
 /** An import, with how many rows it saved, how many of those became new transactions, and the days they cover. */
 class ImportInfo(@Embedded val batch: ImportBatch, val total: Int, val created: Int, val firstDay: LocalDate, val lastDay: LocalDate)
 
+class Booked(val txnId: Long, val date: LocalDate)
+
 class BatchOfTxn(val txnId: Long, val batchId: Long)
 
 class PayeeOnStatement(val text: String, val payeeId: Long)
 
+/** An opening balance used to be the one before the first transaction, so that is its date. */
+class DateOpeningBalances : AutoMigrationSpec {
+    override suspend fun onPostMigrate(connection: SQLiteConnection) =
+        connection.execSQL("UPDATE account SET openingDate = (SELECT MIN(date) FROM txn WHERE accountId = account.id OR toAccountId = account.id)")
+}
+
 @Database(
-    entities = [Account::class, Category::class, Payee::class, Person::class, Card::class, Txn::class, ImportBatch::class, BankLine::class, Offset::class, Rate::class],
-    version = 6,
-    autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3), AutoMigration(from = 3, to = 4), AutoMigration(from = 4, to = 5), AutoMigration(from = 5, to = 6)],
+    entities = [Account::class, Checkpoint::class, Category::class, Payee::class, Person::class, Card::class, Txn::class, ImportBatch::class, BankLine::class, Offset::class, Rate::class],
+    version = 7,
+    autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3), AutoMigration(from = 3, to = 4), AutoMigration(from = 4, to = 5), AutoMigration(from = 5, to = 6),
+        AutoMigration(from = 6, to = 7, spec = DateOpeningBalances::class)],
 )
 @ColumnTypeConverters(Converters::class)
 abstract class ExpenseDb : RoomDatabase() {

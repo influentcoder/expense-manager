@@ -9,6 +9,8 @@ Single-module Android app: Kotlin, Compose, Room 3, no DI framework or navigatio
   and the `Snapshot`s that undo it. A new `Txn` field that an import can change must be added to `Snapshot`.
 - `data/Reimbursements.kt`: the only definition of spending (gross, reimbursed, net). `Offset` links money back to expenses; it counts
   on the expense's date.
+- `data/Ledger.kt`: the only definition of a balance on a date: by the bank's dates, without what is pending. `Checkpoint` is what the bank said;
+  whether it matches is always worked out, never stored. An opening balance is the one at the start of `openingDate`.
 - `Person` and `Card`: a null `personId` is the user ("Me"). A card only points to an account and has no balance; `Txn` keeps its own person,
   so changing a card's holder doesn't change the past. Store at most the last four digits, and never repeat a card number in an error.
 - `mcp/`: `HttpServer` (loopback HTTP) → `McpHandler` (protocol) → `Tools` (what the AI can do); `McpService` hosts them.

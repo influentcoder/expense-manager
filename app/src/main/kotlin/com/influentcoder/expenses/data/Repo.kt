@@ -3,12 +3,16 @@ package com.influentcoder.expenses.data
 import java.time.LocalDate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -172,19 +176,43 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
 
         // The bank's dates count here, so that a purchase near the end of the period falls on the same side for both.
         val end = closing ?: rows.maxOf { it.date }
-        val bankDates = lines.filter { !it.pending }.associate { it.txnId to it.date }
+        val booked = lines.filter { !it.pending }.associate { it.txnId to it.date }
         val onStatement = plans.filter { it.status == RowStatus.EXACT_DUPLICATE }.flatMapTo(HashSet()) { p -> p.candidates.map { it.id } }
         val replaced = txns.mapTo(HashSet()) { it.id }
         val rest = all.filter { it.id !in replaced && it.effectOn(accountId) != null }
-        val balance = account.opening + newLines.filter { !it.pending && it.date <= end }.sumOf { it.amount } +
-            rest.filter { !it.pending && (bankDates[it.id] ?: it.date) <= end }.sumOf { it.effectOn(accountId)!! }
-        val pending = newLines.filter { it.pending }.sumOf { it.amount } + rest.filter { it.pending }.sumOf { it.effectOn(accountId)!! }
+        val ledger = Ledger(
+            account, rest.map { LedgerEntry(it, booked[it.id] ?: it.date, it.effectOn(accountId)!!) } + txns.zip(newLines) { t, l -> LedgerEntry(t, l.date, l.amount) },
+        )
         val period = rows.minOf { it.date }..end
         StatementResult(
-            plans, saved?.let { changed.zip(it.ids).toMap() } ?: emptyMap(), balance, pending,
-            rest.filter { it.id !in bankDates && it.id !in onStatement && it.date in period }, saved?.batchId,
+            plans, saved?.let { changed.zip(it.ids).toMap() } ?: emptyMap(), ledger.balanceOn(end), ledger.pendingOn(end),
+            rest.filter { it.id !in booked && it.id !in onStatement && it.date in period }, saved?.batchId,
         )
     }
+
+    /** The account as the bank would see it. */
+    fun ledger(accountId: Long): Flow<Ledger> = combine(dao.accounts(), dao.ofAccount(accountId), dao.booked(accountId)) { accounts, txns, booked ->
+        val account = requireNotNull(accounts.find { it.account.id == accountId }) { "No account with id $accountId" }.account
+        Ledger.of(account, txns, booked.associate { it.txnId to it.date })
+    }.flowOn(Dispatchers.Default)
+
+    /** Statement balances that were recorded for an account, compared with the ledger, the latest first. */
+    fun checks(accountId: Long): Flow<List<BalanceCheck>> = combine(ledger(accountId), dao.checkpoints()) { l, c -> l.check(c.filter { it.accountId == accountId }) }.flowOn(Dispatchers.Default)
+
+    /** The latest check of each account that has one. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun latestChecks(): Flow<Map<Long, BalanceCheck>> = dao.checkpoints().map { all -> all.map { it.accountId }.distinct() }.distinctUntilChanged().flatMapLatest { ids ->
+        if (ids.isEmpty()) flowOf(emptyMap()) else combine(ids.map(::checks)) { lists -> lists.mapNotNull { it.firstOrNull() }.associateBy { it.checkpoint.accountId } }
+    }
+
+    /** Records what the bank says; one per account and day, so that a second one corrects the first. */
+    suspend fun record(c: Checkpoint): Unit = writing.withLock {
+        requireNotNull(currentBook().account(c.accountId)) { "No account with id ${c.accountId}" }
+        require(c.date <= LocalDate.now().plusDays(1)) { "${c.date} is in the future" }
+        dao.upsert(c.copy(id = dao.checkpointOn(c.accountId, c.date) ?: 0))
+    }
+
+    suspend fun deleteCheckpoint(id: Long): Unit = writing.withLock { dao.deleteCheckpoint(id) }
 
     /** Imports that can be undone, the latest first. */
     fun imports(): Flow<List<ImportInfo>> = dao.imports()
@@ -334,7 +362,9 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
 
     suspend fun save(a: Account): Long = writing.withLock {
         val book = currentBook()
-        val account = a.copy(name = a.name.trim())
+        // Without a date, an opening balance is the one before the first transaction.
+        val dated = a.openingDate != null || a.opening == (book.account(a.id)?.opening ?: 0L)
+        val account = a.copy(name = a.name.trim(), openingDate = if (dated) a.openingDate else dao.firstDay(a.id) ?: LocalDate.now())
         require(account.name.isNotEmpty()) { "Account name is empty" }
         require(Money.isValid(account.currency)) { "Unknown currency ${account.currency}" }
         require(book.accounts.none { it.id != a.id && it.name.equals(account.name, true) }) { "An account named ${account.name} already exists" }

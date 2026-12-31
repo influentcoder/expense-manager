@@ -38,6 +38,7 @@ import com.influentcoder.expenses.data.Rates
 import com.influentcoder.expenses.data.Repo
 import com.influentcoder.expenses.data.Txn
 import com.influentcoder.expenses.mcp.McpService
+import java.time.LocalDate
 import kotlinx.coroutines.launch
 
 enum class Tab(val label: String, val icon: Int) {
@@ -93,8 +94,13 @@ class MainViewModel(val repo: Repo) : ViewModel() {
     var whose by mutableStateOf(Whose.Everyone)
     var byPerson by mutableStateOf(false)
 
+    /** The account being looked at, and the date of the balance check that is open. */
+    var account by mutableStateOf<Long?>(null)
+    var check by mutableStateOf<LocalDate?>(null)
+
     fun open(t: Tab) {
         edited = null
+        account = null
         tab = t
     }
 

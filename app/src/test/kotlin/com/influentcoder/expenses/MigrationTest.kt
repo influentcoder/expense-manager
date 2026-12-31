@@ -137,4 +137,21 @@ class MigrationTest {
         assertEquals(RowStatus.EXACT_DUPLICATE, repo.importStatement(1, listOf(row), null, apply = true).rows.single().status)
         assertEquals(emptyList<Any>() to 9000L, repo.imports().first() to repo.currentBook().balances.single().balance)
     }
+
+    @Test fun `version 6 dates opening balances by the first transaction`() = runBlocking {
+        create(
+            6,
+            "INSERT INTO account(id, name, currency, opening) VALUES (1, 'DBS', 'SGD', 10000), (2, 'Cash', 'SGD', 0), (3, 'Unused', 'SGD', 500)",
+            "INSERT INTO txn(id, kind, date, accountId, amount, note, createdAt) VALUES (7, 'EXPENSE', '2026-12-28', 1, 1250, '', 5)",
+            "INSERT INTO txn(id, kind, date, accountId, amount, toAccountId, toAmount, note, createdAt) VALUES (8, 'TRANSFER', '2026-12-29', 1, 100, 2, 100, '', 5)",
+            "INSERT INTO import_batch(id, accountId, createdAt) VALUES (1, 1, 5)",
+            "INSERT INTO bank_line(accountId, txnId, date, amount, text, batchId) VALUES (1, 7, '2026-12-30', -1250, 'KIOSK', 1)",
+        )
+        val repo = Repo(ExpenseDb.open(context).dao(), Prefs(context), CoroutineScope(Dispatchers.Default))
+        val book = repo.currentBook()
+        assertEquals(listOf(LocalDate.of(2026, 12, 28), LocalDate.of(2026, 12, 29), null), book.accounts.map { it.openingDate })
+        assertEquals(listOf(8650L, 100L, 500L), book.balances.map { it.balance })
+        assertEquals(1, repo.imports().first().size)
+        assertEquals("by the bank's date", listOf(9900L, 8650L), listOf(29, 30).map { repo.ledger(1).first().balanceOn(LocalDate.of(2026, 12, it)) })
+    }
 }

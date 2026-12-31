@@ -7,6 +7,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
@@ -27,7 +31,9 @@ import androidx.compose.ui.unit.dp
 import com.influentcoder.expenses.data.Book
 import com.influentcoder.expenses.data.Money
 import com.influentcoder.expenses.data.Sum
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Currency
 
@@ -42,6 +48,16 @@ fun dayLabel(d: LocalDate): String {
         d.year == today.year -> d.format(sameYear)
         else -> d.format(otherYear)
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DayPicker(day: LocalDate, onDismiss: () -> Unit, onPick: (LocalDate) -> Unit) {
+    val state = rememberDatePickerState(day.atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli())
+    DatePickerDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = { TextButton({ onPick(state.selectedDateMillis?.let { Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate() } ?: day) }) { Text("OK") } },
+    ) { DatePicker(state) }
 }
 
 @Composable

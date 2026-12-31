@@ -29,8 +29,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.DatePicker
-import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -44,7 +42,6 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -76,9 +73,7 @@ import com.influentcoder.expenses.data.Category
 import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.Money
 import java.text.DecimalFormatSymbols
-import java.time.Instant
 import java.time.LocalDate
-import java.time.ZoneOffset
 
 /**
  * Type an amount, tap a category: saved. The other order works too, finishing with ✓.
@@ -106,6 +101,9 @@ fun EntryScreen(vm: MainViewModel, entry: Entry, book: Book) {
         }
         Amounts(entry, book)
         Details(vm, entry, book)
+        entry.openedAfter(book)?.let {
+            Text(it, Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, textAlign = TextAlign.Center)
+        }
         PaidBack(vm, entry, book)
         // At the bottom, next to the keypad, to stay within reach of a thumb.
         Box(Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp), Alignment.BottomStart) {
@@ -241,18 +239,7 @@ private fun DateChip(entry: Entry) {
             DropdownMenuItem({ Text("Pick a date…") }, { picking = true; open = false })
         }
     }
-    if (picking) {
-        val state = rememberDatePickerState((entry.date ?: today).atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli())
-        DatePickerDialog(
-            onDismissRequest = { picking = false },
-            confirmButton = {
-                TextButton({
-                    state.selectedDateMillis?.let { entry.date = Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate() }
-                    picking = false
-                }) { Text("OK") }
-            },
-        ) { DatePicker(state) }
-    }
+    if (picking) DayPicker(entry.date ?: today, { picking = false }) { entry.date = it; picking = false }
 }
 
 @Composable

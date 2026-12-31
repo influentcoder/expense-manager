@@ -216,6 +216,14 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
     }
 
     /** Null while something needed is missing. */
+    /** A warning if the opening balance may include this already. */
+    fun openedAfter(book: Book): String? {
+        val day = date ?: LocalDate.now()
+        val accounts = listOfNotNull(account(book), book.account(toAccountId).takeIf { kind == Kind.TRANSFER })
+        val a = accounts.find { a -> a.openingDate?.let { day < it } == true } ?: return null
+        return "Before the opening balance of ${a.name} (${dayLabel(a.openingDate!!)}), which may already include this"
+    }
+
     fun toDraft(book: Book): Draft? = toTxn(book)?.let { Draft(it, payee, offsets(it, book)) }
 
     fun toTxn(book: Book): Txn? {

@@ -7,6 +7,7 @@ import com.influentcoder.expenses.data.Account
 import com.influentcoder.expenses.data.Book
 import com.influentcoder.expenses.data.Card
 import com.influentcoder.expenses.data.Category
+import com.influentcoder.expenses.data.Checkpoint
 import com.influentcoder.expenses.data.Draft
 import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.Money
@@ -23,6 +24,7 @@ import com.influentcoder.expenses.data.StatementRow
 import com.influentcoder.expenses.data.Sum
 import com.influentcoder.expenses.data.Txn
 import com.influentcoder.expenses.data.offset
+import com.influentcoder.expenses.data.openedAfter
 import com.influentcoder.expenses.data.outstanding
 import com.influentcoder.expenses.data.spending
 import java.io.File
@@ -141,7 +143,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         Tool(
             "query",
             "Run one read-only SQLite SELECT for questions the other tools can't answer. Tables: " +
-                "account(id, name, currency, opening, archived); category(id, parentId, name, emoji, income, archived); " +
+                "account(id, name, currency, opening, archived, openingDate); checkpoint(id, accountId, date, balance): balances the bank stated; category(id, parentId, name, emoji, income, archived); " +
                 "payee(id, name); person(id, name); card(id, accountId, personId, label, last4, archived); txn(id, kind 'EXPENSE'|'INCOME'|'TRANSFER'|'REIMBURSEMENT', date 'YYYY-MM-DD', accountId, amount, categoryId, payeeId, toAccountId, toAmount, " +
                 "origAmount, origCurrency, note, viaAi, createdAt, awaiting, personId, cardId, pending, externalRef, toExternalRef; a personId of NULL is the user); " +
                 "import_batch(id, accountId, createdAt in milliseconds); bank_line(id, accountId, txnId, date, amount with a sign, text, externalRef, pending, batchId): rows of statements as printed; reimbursement(reimbursementId, expenseId, received in the currency " +
@@ -159,7 +161,8 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                 "it again with `apply`, which returns counts, new ids, problems and balances, and an import_batch for undo_import. Importing the same rows " +
                 "again adds nothing. Always send every row of the statement in order, including those handled before, so that identical rows are told " +
                 "apart. Leave out reverted ones. " +
-                "If the balance differs on an account's first statement, its opening balance is probably wrong: offer to correct it with save_account.",
+                "If the balance differs on an account's first statement, its opening balance is probably wrong: offer to correct it with save_account. " +
+                "Once the rows are in, offer to record the closing balance with record_checkpoint.",
             """{"type":"object","properties":{
                 "account":{"type":"string","description":"Account name or id. A bank account holding several currencies is one account per currency here"},
                 "rows":{"type":"array","minItems":1,"items":{"type":"object","properties":{
@@ -202,6 +205,25 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             readOnly = false, destructive = true,
         ) { undoImport(it) },
         Tool(
+            "get_balance",
+            "The balance of an account at the end of a day, by the bank's booking dates and without what is pending, and how it compares with the " +
+                "balances recorded from the bank. If they differ, `transactions_since` are those after the last one that matched: something among them " +
+                "is wrong, double or missing.",
+            """{"type":"object","properties":{"account":{"type":"string","description":"Account name or id"},
+                "date":{"type":"string","description":"YYYY-MM-DD; default today"}},"required":["account"],"additionalProperties":false}""",
+            readOnly = true,
+        ) { balance(repo.currentBook().findAccount(it.need("account")).id, it.date("date") ?: LocalDate.now()) },
+        Tool(
+            "record_checkpoint",
+            "Record the balance a bank statement gives for an account on a day, and compare it with the app, like get_balance. It doesn't change the " +
+                "account's balance. A second one for the same day replaces the first.",
+            """{"type":"object","properties":{"account":{"type":"string","description":"Account name or id"},
+                "date":{"type":"string","description":"The day at whose end the bank had this balance, YYYY-MM-DD"},
+                "balance":{"type":["string","number"],"description":"Booked balance in the account's currency; negative if money is owed, as on a credit card"}},
+                "required":["account","date","balance"],"additionalProperties":false}""",
+            readOnly = false,
+        ) { recordCheckpoint(it) },
+        Tool(
             "list_payees",
             "Payees, most used first, with the category last used for each.",
             """{"type":"object","properties":{"text":{"type":"string","description":"Only names containing this"}},"additionalProperties":false}""",
@@ -238,7 +260,8 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             "Create an account, or change the one given by id. Archiving hides it but keeps its history.",
             """{"type":"object","properties":{"id":{"type":"integer","description":"Omit to create"},"name":{"type":"string"},
                 "currency":{"type":"string","description":"ISO 4217 code; fixed once the account has transactions"},
-                "opening_balance":{"type":["string","number"],"description":"Balance before the first transaction; may be negative"},
+                "opening_balance":{"type":["string","number"],"description":"Balance at the start of opening_date; negative if money is owed"},
+                "opening_date":{"type":"string","description":"YYYY-MM-DD, such as the first day of the first statement. Default for a new balance: the day of the first transaction, or today"},
                 "archived":{"type":"boolean"}},"additionalProperties":false}""",
             readOnly = false,
         ) { saveAccount(it) },
@@ -278,6 +301,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         val offsets = repo.offsets().first()
         val spent = SpendingSum.of(book.spending(month, offsets))
         val awaiting = repo.awaiting().first()
+        val latest = repo.latestChecks().first()
         return buildJsonObject {
             put("today", today.toString())
             put("home_currency", book.home)
@@ -295,6 +319,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                 book.balances.forEach { (a, balance) ->
                     addJsonObject {
                         put("id", a.id); put("name", a.name); put("currency", a.currency); put("balance", balance.dec(a.currency))
+                        latest[a.id]?.let { c -> put("last_checked", c.checkpoint.date.toString()); put("bank_minus_app", c.difference.dec(a.currency)) }
                         if (a.archived) put("archived", true)
                     }
                 }
@@ -351,19 +376,19 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         }
     }
 
-    private suspend fun add(a: JsonObject): JsonObject = save(a) { item, book ->
+    private suspend fun add(a: JsonObject): JsonObject = save(a, emptyMap()) { item, book ->
         item.toDraft(Txn(kind = Kind.EXPENSE, date = LocalDate.now(), accountId = 0, amount = 0, viaAi = true), book)
     }
 
     private suspend fun update(a: JsonObject): JsonObject {
         val old = repo.txns(a.items("transactions").mapNotNull { it.long("id") }).associateBy { it.id }
-        return save(a) { item, book ->
+        return save(a, old) { item, book ->
             val id = requireNotNull(item.long("id")) { "id is required" }
             item.toDraft(requireNotNull(old[id]) { "No transaction with id $id" }, book)
         }
     }
 
-    private suspend fun save(a: JsonObject, map: (JsonObject, Book) -> Draft): JsonObject {
+    private suspend fun save(a: JsonObject, old: Map<Long, Txn>, map: (JsonObject, Book) -> Draft): JsonObject {
         val book = repo.currentBook()
         val items = a.items("transactions")
         val expenses = repo.txns(items.flatMap { it.reimburses().orEmpty().map { r -> r.expense } }.distinct().take(900)).associateBy { it.id }
@@ -379,6 +404,8 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             put("saved", ids.size)
             put("ids", ids.json())
             put("balances", after.balancesOf(saved.values))
+            // Not again for what was there before, unless it moved.
+            warnings(after, ids.mapNotNull(saved::get).filter { t -> old[t.id].let { it == null || it.date != t.date || it.accountId != t.accountId || it.toAccountId != t.toAccountId } }.map { it.id to it })
             if (a.bool("details") == true) put("transactions", ids.mapNotNull(saved::get).json(after, links(after)))
         }
     }
@@ -569,8 +596,61 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                 putJsonArray("problems") { result.rows.forEachIndexed { i, p -> if (p.status in open) add(p.json(i, null, after, links)) } }
                 put("balances", after.balancesOf(repo.txns(result.ids.values.take(900)) + result.rows.mapNotNull { it.draft?.txn }))
             }
+            warnings(after, result.rows.mapIndexedNotNull { i, p -> p.draft?.txn?.takeIf { p.status == RowStatus.NEW }?.let { (result.ids[i] ?: i.toLong()) to it } }, if (apply) "Transactions" else "Rows")
             if (details) putJsonArray("rows") { result.rows.forEachIndexed { i, p -> add(p.json(i, result.ids[i], after, links)) } }
             put("in_app_but_not_on_statement", if (details) result.missing.json(after, links) else result.missing.map { it.id }.json())
+        }
+    }
+
+    /** What is worth knowing but no reason to refuse; [txns] by the number they are known by. */
+    private fun JsonObjectBuilder.warnings(book: Book, txns: List<Pair<Long, Txn>>, what: String = "Transactions") {
+        val early = txns.flatMap { (id, t) -> book.openedAfter(t).map { it to id } }.groupBy({ it.first }, { it.second })
+        if (early.isNotEmpty()) putJsonArray("warnings") {
+            early.forEach { (a, ids) ->
+                add("$what ${ids.take(20).joinToString()}${if (ids.size > 20) " and ${ids.size - 20} more" else ""}: dated before the opening balance of ${a.name} (${a.openingDate}), which may already include them")
+            }
+        }
+    }
+
+    private suspend fun recordCheckpoint(a: JsonObject): JsonObject {
+        val account = repo.currentBook().findAccount(a.need("account"))
+        val date = requireNotNull(a.date("date")) { "date is required" }
+        repo.record(Checkpoint(accountId = account.id, date = date, balance = Money.toMinor(requireNotNull(a.dec("balance")) { "balance is required" }, account.currency)))
+        return balance(account.id, date)
+    }
+
+    private suspend fun balance(accountId: Long, date: LocalDate): JsonObject {
+        val book = repo.currentBook()
+        val ledger = repo.ledger(accountId).first()
+        val checks = repo.checks(accountId).first()
+        val account = ledger.account
+        fun Long.money() = dec(account.currency)
+        val check = checks.find { it.checkpoint.date == date }
+        return buildJsonObject {
+            put("account", account.name); put("date", date.toString()); put("currency", account.currency)
+            put("app_balance", ledger.balanceOn(date).money())
+            ledger.pendingOn(date).takeIf { it != 0L }?.let { put("pending_not_in_balance", it.money()) }
+            if (check != null) { put("bank_balance", check.checkpoint.balance.money()); put("bank_minus_app", check.difference.money()); put("matches", check.matches) }
+            (if (check != null) check.since else checks.find { it.matches && it.checkpoint.date < date }?.checkpoint)?.let { put("last_match_before", it.date.toString()) }
+            put("opening_balance", account.opening.money()); account.openingDate?.let { put("opening_date", it.toString()) }
+            if (account.openingDate?.let { date < it } == true) putJsonArray("warnings") { add("$date is before the opening balance, so the app can't know the balance on that day") }
+            if (check != null && !check.matches) {
+                put("transactions_since_total", check.entries.size)
+                putJsonArray("transactions_since") {
+                    check.entries.take(200).forEach { e ->
+                        addJsonObject {
+                            put("id", e.txn.id); put("date", e.date.toString()); put("amount", e.amount.money())
+                            (book.payee(e.txn.payeeId)?.name ?: e.txn.note.ifEmpty { null })?.let { put("text", it) }
+                            if (e.txn.kind == Kind.TRANSFER) put("type", "transfer")
+                            if (e.txn.pending) put("status", "pending")
+                        }
+                    }
+                }
+            }
+            val others = checks.filter { it !== check }
+            if (others.isNotEmpty()) putJsonArray("other_checkpoints") {
+                others.take(24).forEach { c -> addJsonObject { put("date", c.checkpoint.date.toString()); put("bank_balance", c.checkpoint.balance.money()); put("bank_minus_app", c.difference.money()) } }
+            }
         }
     }
 
@@ -729,13 +809,14 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                 name = a.str("name") ?: old?.name ?: throw IllegalArgumentException("name is required"),
                 currency = currency,
                 opening = a.dec("opening_balance")?.let { Money.toMinor(it, currency) } ?: old?.opening ?: 0,
+                openingDate = a.date("opening_date") ?: old?.openingDate,
                 archived = a.bool("archived") ?: old?.archived ?: false,
             ),
         )
         val (account, balance) = repo.currentBook().balances.first { it.account.id == id }
         return buildJsonObject {
             put("id", id); put("name", account.name); put("currency", account.currency)
-            put("balance", balance.dec(account.currency)); put("archived", account.archived)
+            put("balance", balance.dec(account.currency)); account.openingDate?.let { put("opening_date", it.toString()) }; put("archived", account.archived)
         }
     }
 

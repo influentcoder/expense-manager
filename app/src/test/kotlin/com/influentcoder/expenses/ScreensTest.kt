@@ -17,6 +17,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.influentcoder.expenses.data.Card
+import com.influentcoder.expenses.data.Checkpoint
 import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.StatementRow
 import com.influentcoder.expenses.data.Txn
@@ -337,5 +338,41 @@ class ScreensTest {
         tap("Undo import")
         awaitCount(before - 2)
         await("show up here")
+    }
+
+    @Test fun `an account is checked against the bank`() {
+        val today = LocalDate.now()
+        runBlocking {
+            vm.repo.sampleData()
+            val account = vm.repo.currentBook().account(1)!!
+            vm.repo.save(account.copy(opening = 50_000, openingDate = today.minusDays(3)))
+            vm.repo.record(Checkpoint(accountId = 1, date = today.minusDays(2), balance = vm.repo.ledger(1).first().balanceOn(today.minusDays(2))))
+            vm.repo.record(Checkpoint(accountId = 1, date = today, balance = vm.repo.ledger(1).first().balanceOn(today) + 700))
+        }
+        show()
+        compose.onNodeWithText("Accounts").performClick()
+        await("bank has €7.00 more")
+        shot("accounts-checked")
+        compose.onNodeWithText("bank has", substring = true).performClick()
+        await("Check with bank")
+        await("✓ matches bank")
+        shot("account")
+        compose.onNodeWithText("bank has €7.00 more").performClick()
+        await("Difference")
+        shot("check")
+        tap("Ramen")
+        await("JPY ▾")
+        compose.onNodeWithContentDescription("Close").performClick()
+        tap("Delete this check")
+        await("Balance checks")
+        compose.waitUntil(5_000) { compose.waitForIdle(); compose.onAllNodesWithText("bank has €7.00 more").fetchSemanticsNodes().isEmpty() }
+        tap("Undo")
+        await("bank has €7.00 more")
+
+        // The form warns before the opening balance.
+        val early = all().first { it.accountId == 1L && it.date < today.minusDays(3) }
+        vm.edit(early)
+        await("which may already include this")
+        shot("edit-early")
     }
 }
