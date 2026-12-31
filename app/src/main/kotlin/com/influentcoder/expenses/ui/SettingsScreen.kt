@@ -55,6 +55,7 @@ fun SettingsScreen(vm: MainViewModel, book: Book) {
     var refunds by remember { mutableStateOf(false) }
     var people by remember { mutableStateOf(false) }
     var imports by remember { mutableStateOf(false) }
+    if (vm.rules) return RulesScreen(vm, book) { vm.rules = false }
     if (imports) return ImportsScreen(vm, book) { imports = false }
     if (people) return PeopleScreen(vm, book) { people = false }
     if (refunds) return RefundsScreen(vm, book) { refunds = false }
@@ -67,6 +68,7 @@ fun SettingsScreen(vm: MainViewModel, book: Book) {
         Item("Payees", { payees = true }) { Text("Rename, merge or delete") }
         Item("People and cards", { people = true }) { Text("Who spent what, with supplementary cards") }
         Item("Convert refunds", { refunds = true }) { Text("Turn income into money back, which reduces spending") }
+        Item("Rules", { vm.rules = true }) { Text("Clean up and categorise what is imported") }
         Item("Statement imports", { imports = true }) { Text("See or undo what was imported from your bank") }
         Item("Home currency", { choosingHome = true }) { Text("Totals are shown in ${book.home}") }
         Item(

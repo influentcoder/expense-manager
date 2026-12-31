@@ -61,7 +61,7 @@ class McpTest {
         assertEquals("2025-06-18", reply!!.getValue("result").jsonObject.s("protocolVersion"))
         assertEquals(202 to null, mcp.post("""{"jsonrpc":"2.0","method":"notifications/initialized"}"""))
         val list = mcp.post("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}""", mapOf("MCP-Protocol-Version" to "2025-06-18")).second!!.getValue("result").jsonObject
-        assertEquals(18, list.list("tools").size)
+        assertEquals(21, list.list("tools").size)
         assertNull(list["resultType"])
     }
 

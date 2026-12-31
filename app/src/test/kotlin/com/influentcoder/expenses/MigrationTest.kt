@@ -7,6 +7,8 @@ import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.Offset
 import com.influentcoder.expenses.data.Prefs
 import com.influentcoder.expenses.data.Repo
+import com.influentcoder.expenses.data.Rule
+import com.influentcoder.expenses.data.RuleDraft
 import com.influentcoder.expenses.data.RowStatus
 import com.influentcoder.expenses.data.StatementRow
 import java.io.File
@@ -153,5 +155,19 @@ class MigrationTest {
         assertEquals(listOf(8650L, 100L, 500L), book.balances.map { it.balance })
         assertEquals(1, repo.imports().first().size)
         assertEquals("by the bank's date", listOf(9900L, 8650L), listOf(29, 30).map { repo.ledger(1).first().balanceOn(LocalDate.of(2026, 12, it)) })
+    }
+
+    @Test fun `version 7 gets rules, and takes every category as set by hand`() = runBlocking {
+        create(
+            7,
+            "INSERT INTO account(id, name, currency, opening, openingDate) VALUES (1, 'DBS', 'SGD', 10000, '2026-12-01')",
+            "INSERT INTO category(id, name, emoji, income) VALUES (4, 'Food', 'x', 0), (5, 'Fun', 'y', 0)",
+            "INSERT INTO txn(id, kind, date, accountId, amount, categoryId, note, viaAi, createdAt) VALUES (7, 'EXPENSE', '2026-12-28', 1, 1250, 4, 'KIOSK EAST', 1, 5), (8, 'EXPENSE', '2026-12-28', 1, 900, NULL, 'KIOSK EAST', 1, 5)",
+            "INSERT INTO checkpoint(accountId, date, balance) VALUES (1, '2026-12-28', 7850)",
+        )
+        val repo = Repo(ExpenseDb.open(context).dao(), Prefs(context), CoroutineScope(Dispatchers.Default))
+        assertEquals(true, repo.checks(1).first().single().matches)
+        val effect = repo.preview(RuleDraft(Rule(text = "Kiosk", categoryId = 5)))
+        assertEquals(listOf(8L) to listOf(7L), effect.changes.map { it.old.id } to effect.kept.map { it.id })
     }
 }

@@ -20,6 +20,8 @@ import com.influentcoder.expenses.data.Card
 import com.influentcoder.expenses.data.Checkpoint
 import com.influentcoder.expenses.data.Kind
 import com.influentcoder.expenses.data.StatementRow
+import com.influentcoder.expenses.data.Rule as LedgerRule
+import com.influentcoder.expenses.data.RuleDraft
 import com.influentcoder.expenses.data.Txn
 import com.influentcoder.expenses.ui.ExpensesTheme
 import com.influentcoder.expenses.ui.Main
@@ -28,6 +30,7 @@ import java.time.LocalDate
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -374,5 +377,48 @@ class ScreensTest {
         vm.edit(early)
         await("which may already include this")
         shot("edit-early")
+    }
+
+    @Test fun `a correction can become a rule`() {
+        val today = LocalDate.now()
+        runBlocking {
+            vm.repo.sampleData()
+            fun row(back: Long, cents: Long, text: String) = StatementRow(today.minusDays(back), -cents, text)
+            vm.repo.importStatement(1, listOf(row(0, 1_810, "MKT ELMWOOD 0412"), row(0, 2_390, "MKT ELMWOOD 0397"), row(0, 990, "ELMWOOD CINEMA")), null, apply = true)
+        }
+        show()
+        val t = all().first { it.amount == 1_810L }
+        vm.edit(t)
+        await("MKT ELMWOOD 0412")
+        val book = runBlocking { vm.repo.currentBook() }
+        compose.runOnIdle {
+            val entry = vm.edited!!
+            entry.changePayee("Elmwood Market", book)
+            entry.pickCategory(book.categories.first { it.name == "Groceries" }.id)
+            vm.save(entry, book)
+        }
+        await("Saved. Always do this for MKT ELMWOOD?")
+        shot("rule-offer")
+        tap("Add rule")
+        await("Save and change 1")
+        shot("rule")
+        tap("Save and change 1")
+        await("Rule saved, 1 changed")
+        fun state() = all().filter { it.amount in listOf(990L, 1_810L, 2_390L) }.sortedBy { it.amount }.map { it.payeeId != null && it.categoryId != null }
+        compose.waitUntil(5_000) { compose.waitForIdle(); state() == listOf(false, true, true) }
+        tap("Undo")
+        compose.waitUntil(5_000) { compose.waitForIdle(); state() == listOf(false, true, false) }
+        assertTrue(runBlocking { vm.repo.currentBook().rules }.isEmpty())
+
+        runBlocking { vm.repo.save(RuleDraft(LedgerRule(text = "ELMWOOD CINEMA", accountId = 1, categoryId = book.categories.first { it.name == "Fun" }.id))) }
+        compose.onNodeWithText("Settings").performClick()
+        tap("Rules")
+        await("ELMWOOD CINEMA")
+        shot("rules")
+        tap("ELMWOOD CINEMA")
+        await("Edit rule")
+        await("Save and change 1")
+        compose.onNodeWithContentDescription("Back").performClick()
+        await("Add rule")
     }
 }

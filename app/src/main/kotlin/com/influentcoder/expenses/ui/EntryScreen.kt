@@ -114,7 +114,7 @@ fun EntryScreen(vm: MainViewModel, entry: Entry, book: Book) {
     }
 }
 
-private fun label(k: Kind) = when (k) {
+fun label(k: Kind) = when (k) {
     Kind.EXPENSE -> "Expense"
     Kind.INCOME -> "Income"
     Kind.TRANSFER -> "Transfer"

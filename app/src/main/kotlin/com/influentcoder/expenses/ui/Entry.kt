@@ -68,6 +68,9 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
     /** True while the category is one that came with the payee, not one that was picked. */
     private var guessed = false
 
+    /** True while nobody has looked at a category that the app worked out. Saving another one, guessed or not, is a choice. */
+    private var untouched = original?.autoCategory == true
+
     /** Fills in what only the book knows: the payee's name, and amounts, which depend on the account's currency. */
     fun load(book: Book) {
         val t = original
@@ -148,6 +151,7 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
     fun pickCategory(id: Long) {
         categoryId = id
         guessed = false
+        untouched = false
     }
 
     /** Brings along the category last used with this payee, unless one was picked already. */
@@ -215,7 +219,6 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
         editingSecond = false
     }
 
-    /** Null while something needed is missing. */
     /** A warning if the opening balance may include this already. */
     fun openedAfter(book: Book): String? {
         val day = date ?: LocalDate.now()
@@ -226,6 +229,7 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
 
     fun toDraft(book: Book): Draft? = toTxn(book)?.let { Draft(it, payee, offsets(it, book)) }
 
+    /** Null while something needed is missing. */
     fun toTxn(book: Book): Txn? {
         val account = account(book) ?: return null
         val entered = minor(book).takeIf { it > 0 } ?: return null
@@ -238,7 +242,7 @@ class Entry(val original: Txn? = null, lastAccount: Long = 0) {
         }
         return t.copy(
             amount = converted ?: entered,
-            categoryId = categoryId,
+            categoryId = categoryId, autoCategory = untouched && categoryId == original?.categoryId,
             origAmount = entered.takeIf { converted != null },
             origCurrency = currency(book).takeIf { converted != null },
         )

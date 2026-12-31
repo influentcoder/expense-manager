@@ -199,7 +199,7 @@ fun RefundsScreen(vm: MainViewModel, book: Book, onBack: () -> Unit) {
         choosing = false
         ticked = emptySet()
         vm.launch {
-            vm.repo.save(chosen.map { Draft(it.copy(kind = Kind.REIMBURSEMENT, categoryId = category)) })
+            vm.repo.save(chosen.map { Draft(it.copy(kind = Kind.REIMBURSEMENT, categoryId = category, autoCategory = false)) })
             vm.offerUndo("Converted ${chosen.size}") { vm.repo.save(chosen.map { Draft(it) }) }
         }
     }

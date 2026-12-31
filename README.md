@@ -8,6 +8,7 @@ Everything stays on the phone, and an AI assistant on the same phone can work wi
 - Payees that remember their usual category
 - Money back for shared or refunded expenses, which lowers spending instead of counting as income, and a list of what is still owed
 - People, and cards that share an account, to see who spent what on one credit card bill
+- Rules that clean up and categorise what is imported, offered when you correct a transaction
 - Balance checks against the bank, showing what happened since an account last matched
 - Bank statements matched with what you entered, through an AI assistant
 - Categories with one level of sub-categories, all editable
@@ -32,6 +33,7 @@ Any other MCP client that speaks Streamable HTTP works too, with the same URL an
 | `add_transactions`, `update_transactions`, `delete_transactions` | One or many, all or nothing |
 | `import_statement` | Dry run, then import or reconcile a bank statement; repeating it adds nothing |
 | `get_balance`, `record_checkpoint` | Balance on a date, and how it compares with the bank |
+| `list_rules`, `save_rule`, `delete_rule` | Rules for imported rows, with a preview of the past transactions they change |
 | `list_imports`, `undo_import` | See past imports and take one back as a whole |
 | `list_payees`, `rename_payee` | Look up, rename and merge |
 | `save_account`, `save_category`, `save_person`, `save_card` | Create, rename, archive |

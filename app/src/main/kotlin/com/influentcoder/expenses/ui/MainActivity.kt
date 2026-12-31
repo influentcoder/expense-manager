@@ -20,6 +20,7 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -36,6 +37,7 @@ import com.influentcoder.expenses.data.Book
 import com.influentcoder.expenses.data.Money
 import com.influentcoder.expenses.data.Rates
 import com.influentcoder.expenses.data.Repo
+import com.influentcoder.expenses.data.Rule
 import com.influentcoder.expenses.data.Txn
 import com.influentcoder.expenses.mcp.McpService
 import java.time.LocalDate
@@ -98,8 +100,16 @@ class MainViewModel(val repo: Repo) : ViewModel() {
     var account by mutableStateOf<Long?>(null)
     var check by mutableStateOf<LocalDate?>(null)
 
+    /** Rule being edited, shown over the current tab. */
+    var rule by mutableStateOf<Rule?>(null)
+
+    /** Whether Settings shows the list of rules. */
+    var rules by mutableStateOf(false)
+
     fun open(t: Tab) {
         edited = null
+        rule = null
+        rules = false
         account = null
         tab = t
     }
@@ -122,7 +132,8 @@ class MainViewModel(val repo: Repo) : ViewModel() {
         launch({ if (inEditor) edited = entry else this.draft = entry }) {
             val id = repo.save(draft)
             repo.prefs.lastAccount = t.accountId
-            if (entry.original == null) {
+            if (entry.original != null) repo.suggestRule(entry.original, id)?.let { offerRule(it) }
+            else {
                 val account = book.account(t.accountId)!!
                 val amount = Money.format(t.origAmount ?: t.amount, t.origCurrency ?: account.currency)
                 val what = book.account(t.toAccountId)?.let { "to ${it.name}" } ?: book.category(t.categoryId)?.name ?: "uncategorised"
@@ -148,6 +159,15 @@ class MainViewModel(val repo: Repo) : ViewModel() {
         }
     }
 
+    private suspend fun offerRule(r: Rule) {
+        snackbar.currentSnackbarData?.dismiss()
+        val answer = snackbar.showSnackbar("Saved. Always do this for ${r.text.take(40)}?", if (r.id == 0L) "Add rule" else "Change rule", duration = SnackbarDuration.Long)
+        if (answer == SnackbarResult.ActionPerformed) {
+            edited = null
+            rule = r
+        }
+    }
+
     suspend fun offerUndo(message: String, undo: suspend () -> Unit) {
         snackbar.currentSnackbarData?.dismiss()
         if (snackbar.showSnackbar(message, "Undo", duration = SnackbarDuration.Short) == SnackbarResult.ActionPerformed) undo()
@@ -160,13 +180,14 @@ fun Main(vm: MainViewModel) {
     val empty = remember { Book(vm.repo.prefs.home.value) }
     val book = loaded ?: empty
     val edited = vm.edited
+    val rule = vm.rule
 
     BackHandler(edited != null || vm.tab != Tab.Add) { if (edited != null) vm.closeEditor() else vm.open(Tab.Add) }
 
     Scaffold(
         snackbarHost = { SnackbarHost(vm.snackbar) },
         bottomBar = {
-            if (edited == null) NavigationBar {
+            if (edited == null && rule == null) NavigationBar {
                 Tab.entries.forEach {
                     NavigationBarItem(
                         selected = vm.tab == it, onClick = { vm.open(it) },
@@ -178,6 +199,7 @@ fun Main(vm: MainViewModel) {
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
             if (edited != null) EntryScreen(vm, edited, book)
+            else if (rule != null) key(rule) { RuleScreen(vm, book, rule) { vm.rule = null } }
             else when (vm.tab) {
                 Tab.Add -> EntryScreen(vm, vm.draft, book)
                 Tab.Activity -> ActivityScreen(vm, book)

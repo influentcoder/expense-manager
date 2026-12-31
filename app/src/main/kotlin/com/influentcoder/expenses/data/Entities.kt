@@ -133,6 +133,8 @@ data class Txn(
     val externalRef: String? = null,
     /** Transfers only: the same in [toAccountId], as each bank has its own. */
     val toExternalRef: String? = null,
+    /** The app worked out the category, from a rule or the payee. False if someone chose it, or for all that is known did: then no rule may change it. */
+    @ColumnInfo(defaultValue = "0") val autoCategory: Boolean = false,
 ) {
     fun refOn(account: Long): String? = if (accountId == account) externalRef else if (toAccountId == account) toExternalRef else null
 
@@ -203,6 +205,36 @@ data class BankLine(
     /** [Snapshot]s of the transaction before and after the import; [oldTxn] is null if the import created it. */
     val oldTxn: String? = null,
     val newTxn: String? = null,
+)
+
+/** What to make of imported rows whose text has the words of [text]. See [Rules]. */
+@Entity(
+    tableName = "rule",
+    foreignKeys = [
+        ForeignKey(Account::class, ["id"], ["accountId"]),
+        ForeignKey(Account::class, ["id"], ["otherAccountId"]),
+        ForeignKey(Payee::class, ["id"], ["payeeId"]),
+        ForeignKey(Category::class, ["id"], ["categoryId"]),
+        ForeignKey(Person::class, ["id"], ["personId"]),
+    ],
+    indices = [Index("accountId"), Index("otherAccountId"), Index("payeeId"), Index("categoryId"), Index("personId")],
+)
+data class Rule(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val text: String,
+    /** Only for this account; null for any. */
+    val accountId: Long? = null,
+    /** Only for money that comes in, or only for money that goes out; null for both. */
+    val moneyIn: Boolean? = null,
+    /** From here on, what it sets. Null leaves it open. */
+    val payeeId: Long? = null,
+    val categoryId: Long? = null,
+    val kind: Kind? = null,
+    /** Transfers only: the account at the other end. */
+    val otherAccountId: Long? = null,
+    /** Whether it sets the person, as a [personId] of null is the user. */
+    @ColumnInfo(defaultValue = "0") val setsPerson: Boolean = false,
+    val personId: Long? = null,
 )
 
 /** Units of [currency] per 1 EUR on [day]. History is kept so past totals don't drift. */

@@ -132,7 +132,7 @@ private fun CardDialog(vm: MainViewModel, book: Book, card: Card, onDismiss: () 
 }
 
 @Composable
-private fun Choice(label: String, value: String, options: List<Pair<String, () -> Unit>>) {
+fun Choice(label: String, value: String, options: List<Pair<String, () -> Unit>>) {
     var open by remember { mutableStateOf(false) }
     Box {
         OutlinedButton({ open = true }, Modifier.fillMaxWidth()) { Text("$label: $value") }

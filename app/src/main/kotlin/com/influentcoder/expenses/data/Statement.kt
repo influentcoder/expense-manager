@@ -1,12 +1,11 @@
 package com.influentcoder.expenses.data
 
-import java.text.Normalizer
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 import kotlin.math.abs
 
 /** A row of a bank statement. */
-class StatementRow(
+data class StatementRow(
     val date: LocalDate,
     /** In minor units of the account's currency; negative when money left the account. */
     val amount: Long,
@@ -32,6 +31,8 @@ class StatementRow(
     val externalRef: String? = null,
     /** Announced by the bank, but not booked yet. */
     val pending: Boolean = false,
+    /** The rule that filled in what was left open. */
+    val rule: Rule? = null,
 ) {
     /** A person, null being the user. */
     class Who(val id: Long?)
@@ -103,7 +104,7 @@ class StatementMatcher(
             require(isFree(r, t)) { "Transaction ${r.txnId} already belongs to another row of this account's statements" }
             require(ownLeg(t)?.let { it.sign() == r.amount.sign() } ?: isOtherSide(r, t)) { "Transaction ${t.id} moves money in the other direction, or in another account" }
             claimed += t.id
-            plans[i] = RowPlan(r, RowStatus.MATCHED, merge(r, t))
+            plans[i] = RowPlan(r, RowStatus.MATCHED, merge(unlessByHand(r, t), t))
         }
         for (i in open()) {
             val r = rows[i]
@@ -161,9 +162,19 @@ class StatementMatcher(
 
     private fun match(r: StatementRow, t: Txn): RowPlan {
         if (abs(r.amount) < (tied[t.id] ?: 0)) return RowPlan(r, RowStatus.NEEDS_DECISION, reason = "The bank's amount is less than what is linked to this transaction as reimbursed", candidates = listOf(t))
+        val row = unlessByHand(r, t)
+        if (row.rule?.kind == Kind.TRANSFER && isByHand(t)) return RowPlan(
+            r, RowStatus.NEEDS_DECISION, reason = "A rule makes this a transfer, but the other side of it has a category that was set by hand and would lose it", candidates = listOf(t),
+        )
         claimed += t.id
-        return RowPlan(r, RowStatus.MATCHED, merge(r, t))
+        return RowPlan(r, RowStatus.MATCHED, merge(row, t))
     }
+
+    private fun isByHand(t: Txn) = t.kind != Kind.TRANSFER && t.categoryId != null && !t.autoCategory
+
+    /** A transfer has no category, so a rule can't make one of what was categorised by hand. */
+    private fun unlessByHand(r: StatementRow, t: Txn) =
+        if (r.rule?.kind == Kind.TRANSFER && isByHand(t) && !isOtherSide(r, t)) r.copy(otherAccountId = null, rule = null) else r
 
     /** Whether [t] can still turn out to be [r]. What is pending waits for its posted row. */
     private fun isFree(r: StatementRow, t: Txn) = t.id !in claimed && if (r.pending) t.id !in linesOf else t.id !in posted
@@ -263,10 +274,12 @@ class StatementMatcher(
 
     private fun fill(r: StatementRow, t: Txn): Draft {
         val payee = book.payee(t.payeeId)?.name ?: payeeOf(r)
-        val given = r.categoryId?.takeIf { book.category(it)?.income == (t.kind == Kind.INCOME) }
+        fun fitting(id: Long?) = id?.takeIf { book.category(it)?.income == (t.kind == Kind.INCOME) }
+        val given = fitting(r.categoryId)
+        val worked = fitting(r.rule?.categoryId)?.takeIf { book.category(it)?.archived == false } ?: payee?.let { book.usualCategory(it, t.kind) }
         return Draft(
             t.copy(
-                categoryId = t.categoryId ?: given ?: payee?.let { book.usualCategory(it, t.kind) },
+                categoryId = t.categoryId ?: given ?: worked, autoCategory = if (t.categoryId != null) t.autoCategory else given == null,
                 origAmount = t.origAmount ?: r.origAmount, origCurrency = t.origCurrency ?: r.origCurrency,
             ),
             payee,
@@ -301,14 +314,9 @@ class StatementMatcher(
     companion object {
         /** Days within which the same amount in the same account is suspicious. */
         private const val NEAR = 3
-        private val marks = Regex("\\p{M}+")
-        private val separators = Regex("[^\\p{L}\\p{N}]+")
 
         /** What stays the same when a merchant appears again: no case, accents, punctuation or reference numbers. */
-        fun key(text: String): String {
-            val all = marks.replace(Normalizer.normalize(text.lowercase(), Normalizer.Form.NFD), "").split(separators).filter { it.isNotEmpty() }
-            return all.filter { w -> w.length <= 3 || w.none(Char::isDigit) }.ifEmpty { all }.joinToString(" ")
-        }
+        fun key(text: String): String = Rules.withoutNumbers(Rules.words(text)).joinToString(" ")
 
         private fun words(text: String): Set<String> = key(text).split(' ').filterTo(HashSet()) { it.length >= 4 }
     }

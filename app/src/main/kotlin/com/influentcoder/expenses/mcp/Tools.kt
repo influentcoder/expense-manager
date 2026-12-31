@@ -17,6 +17,9 @@ import com.influentcoder.expenses.data.PayeeInfo
 import com.influentcoder.expenses.data.Person
 import com.influentcoder.expenses.data.Repo
 import com.influentcoder.expenses.data.RowPlan
+import com.influentcoder.expenses.data.Rule
+import com.influentcoder.expenses.data.RuleChange
+import com.influentcoder.expenses.data.RuleDraft
 import com.influentcoder.expenses.data.RowStatus
 import com.influentcoder.expenses.data.Spending
 import com.influentcoder.expenses.data.SpendingSum
@@ -145,7 +148,8 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             "Run one read-only SQLite SELECT for questions the other tools can't answer. Tables: " +
                 "account(id, name, currency, opening, archived, openingDate); checkpoint(id, accountId, date, balance): balances the bank stated; category(id, parentId, name, emoji, income, archived); " +
                 "payee(id, name); person(id, name); card(id, accountId, personId, label, last4, archived); txn(id, kind 'EXPENSE'|'INCOME'|'TRANSFER'|'REIMBURSEMENT', date 'YYYY-MM-DD', accountId, amount, categoryId, payeeId, toAccountId, toAmount, " +
-                "origAmount, origCurrency, note, viaAi, createdAt, awaiting, personId, cardId, pending, externalRef, toExternalRef; a personId of NULL is the user); " +
+                "origAmount, origCurrency, note, viaAi, createdAt, awaiting, personId, cardId, pending, externalRef, toExternalRef, autoCategory: 1 if the app worked out the category; a personId of NULL is the user); " +
+                "rule(id, text, accountId, moneyIn, payeeId, categoryId, kind, otherAccountId, setsPerson, personId); " +
                 "import_batch(id, accountId, createdAt in milliseconds); bank_line(id, accountId, txnId, date, amount with a sign, text, externalRef, pending, batchId): rows of statements as printed; reimbursement(reimbursementId, expenseId, received in the currency " +
                 "of the reimbursement's account, amount in that of the expense's account); rate(currency, day, perEur). Amounts are positive integers in minor " +
                 "units (cents) of the account's currency, so don't add up different currencies. Returns at most 500 rows.",
@@ -162,6 +166,8 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                 "again adds nothing. Always send every row of the statement in order, including those handled before, so that identical rows are told " +
                 "apart. Leave out reverted ones. " +
                 "If the balance differs on an account's first statement, its opening balance is probably wrong: offer to correct it with save_account. " +
+                "Rules saved with save_rule fill in what a row leaves open, and `rule` tells which one did. When the user corrects a row's payee, category, type " +
+                "or person, and the same is likely to come back, offer to save a rule for it. " +
                 "Once the rows are in, offer to record the closing balance with record_checkpoint.",
             """{"type":"object","properties":{
                 "account":{"type":"string","description":"Account name or id. A bank account holding several currencies is one account per currency here"},
@@ -176,7 +182,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                     "original_amount":{"type":["string","number"],"description":"Positive amount in the currency of the purchase, if the statement gives one"},
                     "original_currency":{"type":"string"},
                     "payee":{"type":"string","description":"A clean name, such as \"Lidl\". Only needed when the preview shows none or a wrong one; the app remembers it for this text"},
-                    "category":{"type":"string","description":"Default: the one last used with the payee"},
+                    "category":{"type":"string","description":"Default: the one of a rule, or else the one last used with the payee. One given here counts as chosen by hand"},
                     "type":{"type":"string","enum":["reimbursement"],"description":"For money in that pays back something spent, such as a refund; the category is then an expense one. Otherwise money in is income. Link it to its expenses afterwards with update_transactions"},
                     "other_account":{"type":"string","description":"The user's own account at the other end: top-ups, currency exchanges, cash withdrawals, credit card bills. Makes the row a transfer, which counts as neither spending nor income"},
                     "other_amount":{"type":["string","number"],"description":"Positive amount in the other account's currency, if different"},
@@ -223,6 +229,42 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                 "required":["account","date","balance"],"additionalProperties":false}""",
             readOnly = false,
         ) { recordCheckpoint(it) },
+        Tool(
+            "list_rules",
+            "Rules that clean up and categorise imported statement rows.",
+            """{"type":"object","additionalProperties":false}""",
+            readOnly = true,
+        ) { repo.currentBook().let { book -> buildJsonObject { putJsonArray("rules") { book.rules.forEach { add(it.json(book)) } } } } },
+        Tool(
+            "save_rule",
+            "Create a rule for imported statement rows, or change the one given by id, where omitted fields keep their value. Without `apply` nothing is saved: " +
+                "it returns the past transactions the rule would change, to show the user first. With `apply` it saves the rule, and changes those past " +
+                "ones that `update_past` names. import_statement applies rules by itself; what is given for a row counts more. If several rules match, the one " +
+                "with the longest text applies, alone. A category set by hand is never changed, and neither is a person other than the user; " +
+                "`kept_category_set_by_hand` lists what stays for that reason. Past transactions don't become transfers, as the other account may have its side already.",
+            """{"type":"object","properties":{"id":{"type":"integer","description":"Omit to create"},
+                "text":{"type":"string","description":"Consecutive whole words of the bank's text, in any case, e.g. \"CORNER SHOP\". Leave out places and numbers that vary"},
+                "account":{"type":"string","description":"Only for this account; empty for any, the default"},
+                "direction":{"type":"string","enum":["in","out","any"],"description":"Only for money that comes in or goes out; default any"},
+                "payee":{"type":"string","description":"The clean name to show, such as \"Lidl\". Created if new; empty to leave it open"},
+                "category":{"type":"string","description":"Such as \"Food/Groceries\"; empty to leave it open"},
+                "type":{"type":"string","enum":["expense","income","reimbursement","transfer",""],"description":"Only needed for a reimbursement or a transfer; empty to leave it open"},
+                "other_account":{"type":"string","description":"For a transfer: the user's own account at the other end"},
+                "person":{"type":"string","description":"Name or id, \"Me\" for the user; empty to leave it to the card"},
+                "apply":{"type":"boolean","default":false,"description":"Save. Only after the user agreed to the preview"},
+                "update_past":{"type":["string","array"],"items":{"type":"integer"},"description":"With apply: \"all\", or the ids from the preview to change. Default: none"}},
+                "additionalProperties":false}""",
+            readOnly = false, destructive = true,
+        ) { saveRule(it) },
+        Tool(
+            "delete_rule",
+            "Delete a rule. What it did to transactions stays.",
+            """{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false}""",
+            readOnly = false, destructive = true,
+        ) { a ->
+            val book = repo.currentBook()
+            buildJsonObject { put("deleted", repo.deleteRule(requireNotNull(a.long("id")) { "id is required" }).json(book)) }
+        },
         Tool(
             "list_payees",
             "Payees, most used first, with the category last used for each.",
@@ -448,10 +490,11 @@ class Tools(private val repo: Repo, private val dbFile: File) {
             ?: throw IllegalArgumentException("There is no account yet; create one with save_account")
         val date = date("date") ?: base.date
         val payee = str("payee")
+        val kept = base.categoryId?.takeIf { (kind == Kind.INCOME) == (base.kind == Kind.INCOME) }
         val categoryId = when {
             kind == Kind.TRANSFER -> null
             "category" in this -> str("category")?.ifBlank { null }?.let { book.findCategory(it, kind == Kind.INCOME).id }
-            else -> base.categoryId?.takeIf { (kind == Kind.INCOME) == (base.kind == Kind.INCOME) }
+            else -> kept
                 ?: (payee ?: book.payee(base.payeeId)?.name?.takeIf { kind != base.kind })?.let { book.usualCategory(it, kind) }
         }
         val awaiting = bool("awaiting_reimbursement")
@@ -459,7 +502,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         val cardId = if ("card" in this) card?.id else base.cardId?.takeIf { book.card(it)?.accountId == account.id }
         val personId = if ("person" in this) str("person")?.ifBlank { null }?.let { book.findPerson(it)?.id }
         else if (card != null && card.id != base.cardId) card.personId else base.personId
-        val t = base.copy(pending = str("status")?.let(::pending) ?: base.pending, externalRef = if ("external_ref" in this) str("external_ref") else base.externalRef, cardId = cardId, personId = personId, awaiting = awaiting ?: base.awaiting, kind = kind, date = date, accountId = account.id, categoryId = categoryId, note = str("note") ?: base.note)
+        val t = base.copy(pending = str("status")?.let(::pending) ?: base.pending, externalRef = if ("external_ref" in this) str("external_ref") else base.externalRef, cardId = cardId, personId = personId, awaiting = awaiting ?: base.awaiting, kind = kind, date = date, accountId = account.id, categoryId = categoryId, autoCategory = "category" !in this && (kept == null || base.autoCategory), note = str("note") ?: base.note)
 
         if (kind == Kind.TRANSFER) {
             require(str("currency")?.uppercase().let { it == null || it == account.currency }) { "A transfer's amount is in the source account's currency; use to_amount for the other side" }
@@ -738,11 +781,74 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                 put("payee", d.payee); put("category", book.path(t.categoryId))
             }
             if (book.people.isNotEmpty()) put("person", book.personName(t.personId))
+            row.rule?.let { put("rule", it.id) }
             book.card(t.cardId)?.let { put("card", it.label) }
             if (status == RowStatus.MATCHED && t.date != row.date) put("date_in_app", t.date.toString())
             if (status == RowStatus.MATCHED && t.note.isNotEmpty()) put("note", t.note)
         }
         reason?.let { put("reason", it); put("candidates", candidates.json(book, links)) }
+    }
+
+    private fun Rule.json(book: Book) = buildJsonObject {
+        put("id", id); put("text", text)
+        book.account(accountId)?.let { put("account", it.name) }
+        moneyIn?.let { put("direction", if (it) "in" else "out") }
+        book.payee(payeeId)?.let { put("payee", it.name) }
+        book.path(categoryId)?.let { put("category", it) }
+        kind?.let { put("type", it.name.lowercase()) }
+        book.account(otherAccountId)?.let { put("other_account", it.name) }
+        if (setsPerson) put("person", book.personName(personId))
+    }
+
+    private suspend fun saveRule(a: JsonObject): JsonObject {
+        val book = repo.currentBook()
+        val old = a.long("id")?.let { id -> requireNotNull(book.rules.find { it.id == id }) { "No rule with id $id" } }
+        /** What a field says: its value, null if it is empty, or what the rule has if it is left out. */
+        fun <T> field(name: String, before: T?, parse: (String) -> T?): T? = if (name in a) a.str(name)?.ifBlank { null }?.let(parse) else before
+        val kind = field("type", old?.kind, ::kind)
+        val moneyIn = field("direction", old?.moneyIn) { d -> when (d) { "in" -> true; "out" -> false; "any" -> null; else -> throw IllegalArgumentException("Unknown direction $d; use in, out or any") } }
+        // Turning a rule into one for transfers leaves nothing to say about these.
+        val transfer = kind == Kind.TRANSFER && old?.kind != Kind.TRANSFER
+        val income = when { kind != null -> kind == Kind.INCOME; else -> moneyIn }
+        val rule = Rule(
+            id = old?.id ?: 0, text = a.str("text") ?: old?.text ?: throw IllegalArgumentException("text is required"),
+            accountId = field("account", old?.accountId) { book.findAccount(it).id }, moneyIn = moneyIn, payeeId = old?.payeeId?.takeIf { !transfer },
+            categoryId = field("category", old?.categoryId?.takeIf { !transfer }) { book.findCategory(it, income).id }, kind = kind,
+            otherAccountId = field("other_account", old?.otherAccountId) { book.findAccount(it).id },
+            setsPerson = if ("person" in a) !a.str("person").isNullOrBlank() else old?.setsPerson ?: false,
+            personId = field("person", old?.personId) { book.findPerson(it)?.id },
+        )
+        val draft = RuleDraft(rule, a.str("payee"))
+        val effect = repo.preview(draft)
+        val apply = a.bool("apply") ?: false
+        val past = when (val u = a["update_past"]) {
+            null, JsonNull -> emptySet()
+            is JsonArray -> u.mapTo(HashSet()) { requireNotNull((it as? JsonPrimitive)?.content?.toLongOrNull()) { "update_past must be \"all\" or a list of ids" } }
+            else -> { require(a.str("update_past") == "all") { "update_past must be \"all\" or a list of ids" }; effect.changes.mapTo(HashSet()) { it.old.id } }
+        }
+        val saved = if (apply) repo.save(draft, past) else null
+        val after = repo.currentBook()
+        return buildJsonObject {
+            put("applied", apply)
+            if (saved != null) {
+                put("rule", after.rules.first { it.id == saved.id }.json(after))
+                put("changed_ids", saved.before.map { it.id }.json())
+            } else {
+                put("would_change", effect.changes.size)
+                putJsonArray("changes") { effect.changes.take(200).forEach { add(it.json(book)) } }
+            }
+            put("kept_category_set_by_hand", effect.kept.take(200).map { it.id }.json())
+        }
+    }
+
+    private fun RuleChange.json(book: Book) = buildJsonObject {
+        put("id", old.id); put("date", old.date.toString()); put("amount", "${old.amount.dec(book.account(old.accountId)!!.currency)} ${book.account(old.accountId)!!.currency}")
+        if (old.note.isNotEmpty()) put("note", old.note)
+        fun change(what: String, from: String?, to: String?) { if (from != to) put(what, buildJsonObject { put("from", from); put("to", to) }) }
+        change("payee", book.payee(old.payeeId)?.name, payee)
+        change("category", book.path(old.categoryId), book.path(new.categoryId))
+        change("type", old.kind.name.lowercase(), new.kind.name.lowercase())
+        change("person", book.personName(old.personId), book.personName(new.personId))
     }
 
     private suspend fun listPayees(a: JsonObject): JsonObject {
@@ -867,6 +973,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                 if (t.kind != Kind.TRANSFER) { put("payee", book.payee(t.payeeId)?.name); put("category", book.path(t.categoryId)) }
                 if (book.people.isNotEmpty()) put("person", book.personName(t.personId))
                 book.card(t.cardId)?.let { put("card", it.label) }
+                if (t.autoCategory) put("automatic_category", true)
                 if (t.note.isNotEmpty()) put("note", t.note)
                 if (t.pending) put("status", "pending")
                 t.externalRef?.let { put("external_ref", it) }

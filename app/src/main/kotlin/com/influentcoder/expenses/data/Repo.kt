@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /**
  * A transaction to save, with its payee by name: null leaves the transaction's payee as it is, empty means none.
@@ -29,10 +30,11 @@ class Draft(val txn: Txn, val payee: String? = null, val offsets: List<Offset>? 
 class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope) {
     private val fresh: Flow<Book> = flow {
         dao.seed(Seed.accounts(prefs.home.value), Seed.categories)
-        val others = combine(dao.payees(), dao.people(), dao.cards(), ::Triple)
+        class Others(val payees: List<PayeeInfo>, val people: List<Person>, val cards: List<Card>, val rules: List<Rule>)
+        val others = combine(dao.payees(), dao.people(), dao.cards(), dao.rules(), ::Others)
         emitAll(
-            combine(prefs.home, dao.accounts(), dao.categories(), dao.rates(), others) { home, accounts, categories, rates, (payees, people, cards) ->
-                Book(home, accounts, categories, rates, payees, people, cards)
+            combine(prefs.home, dao.accounts(), dao.categories(), dao.rates(), others) { home, accounts, categories, rates, o ->
+                Book(home, accounts, categories, rates, o.payees, o.people, o.cards, o.rules)
             },
         )
     }.flowOn(Dispatchers.Default)
@@ -80,7 +82,7 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         }
         check(relevant, new, book)
         val categorised = txns.mapIndexed { i, t ->
-            if (t.kind == Kind.REIMBURSEMENT && t.categoryId == null) t.copy(categoryId = given[i]?.firstOrNull()?.let { new[it.expenseId]?.categoryId }) else t
+            if (t.kind == Kind.REIMBURSEMENT && t.categoryId == null) t.copy(categoryId = given[i]?.firstOrNull()?.let { new[it.expenseId]?.categoryId }, autoCategory = true) else t
         }
         return Changes(categorised, newPayees, given)
     }
@@ -147,17 +149,19 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
      * Matches a statement with the ledger and, if [apply], saves the result. Rows that need a decision are left out;
      * importing the statement again adds just what is missing.
      */
-    suspend fun importStatement(accountId: Long, rows: List<StatementRow>, closing: LocalDate?, apply: Boolean): StatementResult = writing.withLock {
+    suspend fun importStatement(accountId: Long, given: List<StatementRow>, closing: LocalDate?, apply: Boolean): StatementResult = writing.withLock {
         val book = currentBook()
         val account = requireNotNull(book.account(accountId)) { "No account with id $accountId" }
-        require(rows.isNotEmpty()) { "The statement has no rows" }
-        rows.forEachIndexed { i, r ->
+        require(given.isNotEmpty()) { "The statement has no rows" }
+        given.forEachIndexed { i, r ->
             require(r.amount != 0L) { "rows[$i]: amount is zero. Nothing was saved." }
             require(r.text.isNotBlank()) { "rows[$i]: text is empty. Nothing was saved." }
-            require(r.externalRef == null || rows.indexOfFirst { it.externalRef == r.externalRef } == i) { "rows[$i]: external_ref ${r.externalRef} is on more than one row, so it isn't unique; leave it out. Nothing was saved." }
+            require(r.externalRef == null || given.indexOfFirst { it.externalRef == r.externalRef } == i) { "rows[$i]: external_ref ${r.externalRef} is on more than one row, so it isn't unique; leave it out. Nothing was saved." }
             require(r.otherAccountId != accountId) { "rows[$i]: other_account is the statement's own account. Nothing was saved." }
         }
-        val all = dao.between(LocalDate.of(1, 1, 1), LocalDate.of(9999, 12, 31)).first()
+        val rules = Rules(book)
+        val rows = given.map { rules.fill(it, accountId) }
+        val all = everything()
         val lines = dao.bankLines(accountId)
         val learned = dao.payeesOnStatements().associate { StatementMatcher.key(it.text) to it.payeeId }
         val offsets = dao.offsets().first()
@@ -188,6 +192,100 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
             plans, saved?.let { changed.zip(it.ids).toMap() } ?: emptyMap(), ledger.balanceOn(end), ledger.pendingOn(end),
             rest.filter { it.id !in booked && it.id !in onStatement && it.date in period }, saved?.batchId,
         )
+    }
+
+    private suspend fun everything() = dao.between(LocalDate.of(1, 1, 1), LocalDate.of(9999, 12, 31)).first()
+
+    /** Checks a rule and finds its payee, returning the name of one to create. */
+    private fun resolve(d: RuleDraft, book: Book): Pair<Rule, String?> {
+        val name = d.payee?.let(::payeeName)
+        val known = name?.let(book::payee)?.payee
+        val kind = d.rule.kind
+        // An expense only ever goes out, and so on; that needs no saying.
+        val moneyIn = if (kind == null || kind == Kind.TRANSFER) d.rule.moneyIn else (kind != Kind.EXPENSE).also {
+            require(d.rule.moneyIn != !it) { "${kind.name.lowercase().replaceFirstChar(Char::uppercase)} is money ${if (it) "in" else "out"}, so the rule would never apply" }
+        }
+        val r = d.rule.copy(
+            text = d.rule.text.trim().replace(Regex("\\s+"), " "), moneyIn = moneyIn, payeeId = if (name == null) d.rule.payeeId else known?.id,
+            otherAccountId = d.rule.otherAccountId.takeIf { kind == Kind.TRANSFER }, personId = d.rule.personId.takeIf { d.rule.setsPerson },
+        )
+        val new = name?.takeIf { it.isNotEmpty() && known == null }
+        require(r.id == 0L || book.rules.any { it.id == r.id }) { "No rule with id ${r.id}" }
+        require(r.text.length <= 200) { "The text is too long" }
+        require(Rules.words(r.text).sumOf { it.length } >= 2) { "Give at least one word of the bank's text" }
+        require(r.accountId == null || book.account(r.accountId) != null) { "No account with id ${r.accountId}" }
+        require(r.payeeId == null || book.payee(r.payeeId) != null) { "No payee with id ${r.payeeId}" }
+        require(!r.setsPerson || r.personId == null || book.person(r.personId) != null) { "No person with id ${r.personId}" }
+        require(new != null || r.payeeId != null || r.categoryId != null || kind != null || r.setsPerson) { "The rule doesn't set anything yet" }
+        if (kind == Kind.TRANSFER) {
+            require(new == null && r.payeeId == null && r.categoryId == null) { "A transfer has no payee or category" }
+            requireNotNull(book.account(r.otherAccountId)) { "A transfer needs the account at the other end" }
+            require(r.otherAccountId != r.accountId) { "A transfer needs two different accounts" }
+        }
+        r.categoryId?.let {
+            val c = requireNotNull(book.category(it)) { "No category with id $it" }
+            require(!c.income || (moneyIn != false && kind != Kind.REIMBURSEMENT)) { "${c.name} is an income category" }
+            require(c.income || moneyIn != true || kind == Kind.REIMBURSEMENT) { "${c.name} is an expense category; for money in, that needs the type to be a reimbursement" }
+        }
+        book.rules.find { it.id != r.id && Rules.sameScope(it, r) }?.let { throw IllegalArgumentException("Rule ${it.id} is for \"${it.text}\" already; change that one") }
+        return r to new
+    }
+
+    private suspend fun effect(r: Rule, newPayee: String?, book: Book): RuleEffect {
+        val tied = dao.offsets().first().flatMapTo(HashSet()) { listOf(it.reimbursementId, it.expenseId) }
+        val printed = dao.printed().groupBy({ it.txnId }, { it.text })
+        return Rules(book, book.rules.filter { it.id != r.id } + r).effect(r, newPayee ?: book.payee(r.payeeId)?.name, everything(), printed, tied)
+    }
+
+    /** Shows what [save] would do to past transactions. */
+    suspend fun preview(d: RuleDraft): RuleEffect = withContext(Dispatchers.Default) {
+        val book = currentBook()
+        val (r, new) = resolve(d, book)
+        effect(r, new, book)
+    }
+
+    /** Saves a rule, and applies it to those of [past] that [preview] showed. */
+    suspend fun save(d: RuleDraft, past: Set<Long> = emptySet()): RuleSaved = writing.withLock {
+        val book = currentBook()
+        val (r, new) = resolve(d, book)
+        val changes = if (past.isEmpty()) emptyList() else effect(r, new, book).changes.filter { it.old.id in past }
+        val missing = past - changes.mapTo(HashSet()) { it.old.id }
+        require(missing.isEmpty()) { "The rule doesn't change ${if (missing.size == 1) "transaction" else "transactions"} ${missing.take(20).joinToString()}; look at the preview again" }
+        val txns = prepare(changes.map { Draft(it.new) }, book).txns
+        val (id, payee) = dao.save(r, new, txns)
+        RuleSaved(id, book.rules.find { it.id == r.id }, changes.map { it.old }, payee)
+    }
+
+    /** Takes back a [save]. */
+    suspend fun undo(saved: RuleSaved): Unit = writing.withLock { dao.undo(saved, prepare(saved.before.map { Draft(it) }, currentBook()).txns) }
+
+    suspend fun deleteRule(id: Long): Rule = writing.withLock {
+        val rule = requireNotNull(currentBook().rules.find { it.id == id }) { "No rule with id $id" }
+        dao.deleteRule(id)
+        rule
+    }
+
+    /** The rule that would have made a transaction what someone just made of it; null if there is nothing to learn from it. */
+    suspend fun suggestRule(old: Txn, id: Long): Rule? {
+        val new = dao.txns(listOf(id)).firstOrNull() ?: return null
+        if (listOf(old.payeeId, old.categoryId, old.personId, old.kind) == listOf(new.payeeId, new.categoryId, new.personId, new.kind)) return null
+        val book = currentBook()
+        val line = dao.bankLinesOf(listOf(id)).maxByOrNull { it.id }
+        // Before statements could be imported, their text ended up as the payee or the note.
+        val printed = line?.text ?: if (old.viaAi) book.payee(old.payeeId)?.name ?: old.note else return null
+        val text = Rules.textFor(printed).ifEmpty { return null }
+        val account = line?.accountId ?: old.accountId
+        val moneyIn = line?.let { it.amount > 0 } ?: (old.kind != Kind.EXPENSE)
+        val current = Rules(book).find(listOf(printed), account, moneyIn)
+        val base = current?.takeIf { Rules.words(it.text) == Rules.words(text) } ?: Rule(text = text, accountId = current?.accountId, moneyIn = current?.moneyIn)
+        val rule = if (new.kind == Kind.TRANSFER) base.copy(kind = Kind.TRANSFER, moneyIn = moneyIn, otherAccountId = if (new.accountId == account) new.toAccountId else new.accountId, payeeId = null, categoryId = null)
+        else base.copy(
+            kind = Kind.REIMBURSEMENT.takeIf { new.kind == it }, moneyIn = if (new.kind == Kind.REIMBURSEMENT) true else base.moneyIn, otherAccountId = null,
+            payeeId = new.payeeId, categoryId = new.categoryId,
+            setsPerson = base.setsPerson || new.personId != old.personId, personId = if (base.setsPerson || new.personId != old.personId) new.personId else null,
+        )
+        if (rule == current || rule.copy(text = "", id = 0) == current?.copy(text = "", id = 0)) return null
+        return rule.takeIf { runCatching { resolve(RuleDraft(it), book) }.isSuccess }
     }
 
     /** The account as the bank would see it. */
@@ -279,6 +377,7 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
 
     suspend fun deletePayee(id: Long): Unit = writing.withLock {
         val info = requireNotNull(currentBook().payees.find { it.payee.id == id }) { "No payee with id $id" }
+        require(currentBook().rules.none { it.payeeId == id }) { "A rule uses ${info.payee.name}, so it can't be deleted" }
         require(info.uses == 0) { "${info.payee.name} has transactions, so it can't be deleted; rename it to another payee to merge them" }
         dao.deletePayee(id)
     }
@@ -308,7 +407,7 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
 
     suspend fun deletePerson(id: Long): Unit = writing.withLock {
         val person = requireNotNull(currentBook().person(id)) { "No person with id $id" }
-        require(!dao.personInUse(id)) { "${person.name} has transactions or cards, so they can't be deleted; rename them to another person to merge them" }
+        require(!dao.personInUse(id)) { "${person.name} has transactions, cards or rules, so they can't be deleted; rename them to another person to merge them" }
         dao.deletePerson(id)
     }
 
@@ -413,7 +512,7 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
             require(to.id != account.id) { "A transfer needs two different accounts" }
             val toAmount = if (to.currency == account.currency) t.amount else t.toAmount
             require(toAmount != null && toAmount > 0) { "A transfer between currencies needs the amount received" }
-            return t.copy(toAmount = toAmount, categoryId = null, payeeId = null, awaiting = false, origAmount = null, origCurrency = null, note = t.note.trim())
+            return t.copy(toAmount = toAmount, categoryId = null, autoCategory = false, payeeId = null, awaiting = false, origAmount = null, origCurrency = null, note = t.note.trim())
         }
         t.categoryId?.let {
             val c = requireNotNull(book.category(it)) { "No category with id $it" }
@@ -423,7 +522,7 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
         val foreign = t.origCurrency != null && t.origCurrency != account.currency
         require(!foreign || (Money.isValid(t.origCurrency) && (t.origAmount ?: 0) > 0)) { "Invalid original amount" }
         return t.copy(
-            toAccountId = null, toAmount = null, note = t.note.trim(), awaiting = t.awaiting && t.kind == Kind.EXPENSE,
+            toAccountId = null, toAmount = null, note = t.note.trim(), autoCategory = t.autoCategory && t.categoryId != null, awaiting = t.awaiting && t.kind == Kind.EXPENSE,
             origAmount = t.origAmount.takeIf { foreign }, origCurrency = t.origCurrency.takeIf { foreign },
         )
     }

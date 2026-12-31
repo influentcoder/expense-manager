@@ -13,6 +13,7 @@ class Book(
     /** Everyone but the user. */
     val people: List<Person> = emptyList(),
     val cards: List<Card> = emptyList(),
+    val rules: List<Rule> = emptyList(),
 ) {
     val accounts: List<Account> = balances.map { it.account }
     val activeAccounts: List<Account> = accounts.filter { !it.archived }

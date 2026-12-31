@@ -99,6 +99,35 @@ abstract class ExpenseDao {
     @Query("SELECT * FROM person ORDER BY name")
     abstract fun people(): Flow<List<Person>>
 
+    @Query("SELECT * FROM rule ORDER BY text COLLATE NOCASE, id")
+    abstract fun rules(): Flow<List<Rule>>
+
+    @Insert abstract suspend fun insert(r: Rule): Long
+    @Update abstract suspend fun update(r: Rule)
+
+    @Query("DELETE FROM rule WHERE id = :id")
+    abstract suspend fun deleteRule(id: Long)
+
+    @Query("SELECT txnId, text FROM bank_line")
+    abstract suspend fun printed(): List<Printed>
+
+    /** Saves a rule, with a payee to create for it, and what it changes about [txns], which are all of that payee. */
+    @Transaction
+    open suspend fun save(r: Rule, newPayee: String?, txns: List<Txn>): Pair<Long, Long?> {
+        val payee = newPayee?.let { insert(Payee(name = it)) }
+        val rule = if (payee == null) r else r.copy(payeeId = payee)
+        val id = if (rule.id == 0L) insert(rule) else rule.id.also { update(rule) }
+        upsert(if (payee == null) txns else txns.map { it.copy(payeeId = payee) })
+        return id to payee
+    }
+
+    @Transaction
+    open suspend fun undo(r: RuleSaved, before: List<Txn>) {
+        upsert(before)
+        if (r.previous != null) update(r.previous) else deleteRule(r.id)
+        r.newPayee?.let { deletePayeeIfUnused(it) }
+    }
+
     @Query("SELECT * FROM card ORDER BY accountId, id")
     abstract fun cards(): Flow<List<Card>>
 
@@ -113,6 +142,9 @@ abstract class ExpenseDao {
     @Query("UPDATE card SET personId = :to WHERE personId = :from")
     abstract suspend fun moveCards(from: Long, to: Long?)
 
+    @Query("UPDATE rule SET personId = :to WHERE personId = :from")
+    abstract suspend fun movePersonRules(from: Long, to: Long?)
+
     @Query("DELETE FROM person WHERE id = :id")
     abstract suspend fun deletePerson(id: Long)
 
@@ -120,10 +152,11 @@ abstract class ExpenseDao {
     open suspend fun mergePerson(from: Long, into: Long?) {
         moveTxns(from, into)
         moveCards(from, into)
+        movePersonRules(from, into)
         deletePerson(from)
     }
 
-    @Query("SELECT EXISTS(SELECT 1 FROM txn WHERE personId = :id) OR EXISTS(SELECT 1 FROM card WHERE personId = :id)")
+    @Query("SELECT EXISTS(SELECT 1 FROM txn WHERE personId = :id) OR EXISTS(SELECT 1 FROM card WHERE personId = :id) OR EXISTS(SELECT 1 FROM rule WHERE personId = :id)")
     abstract suspend fun personInUse(id: Long): Boolean
 
     @Query("SELECT EXISTS(SELECT 1 FROM txn WHERE cardId = :id)")
@@ -197,7 +230,7 @@ abstract class ExpenseDao {
     @Query("DELETE FROM import_batch WHERE id = :batch")
     abstract suspend fun deleteBatch(batch: Long)
 
-    @Query("DELETE FROM payee WHERE id = :id AND NOT EXISTS (SELECT 1 FROM txn WHERE payeeId = :id)")
+    @Query("DELETE FROM payee WHERE id = :id AND NOT EXISTS (SELECT 1 FROM txn WHERE payeeId = :id) AND NOT EXISTS (SELECT 1 FROM rule WHERE payeeId = :id)")
     abstract suspend fun deletePayeeIfUnused(id: Long)
 
     /** Removes a batch with its rows and the transactions it created, and saves [restored] over those it changed. */
@@ -241,12 +274,16 @@ abstract class ExpenseDao {
     @Query("UPDATE txn SET payeeId = :to WHERE payeeId = :from")
     abstract suspend fun movePayee(from: Long, to: Long)
 
+    @Query("UPDATE rule SET payeeId = :to WHERE payeeId = :from")
+    abstract suspend fun movePayeeRules(from: Long, to: Long)
+
     @Query("DELETE FROM payee WHERE id = :id")
     abstract suspend fun deletePayee(id: Long)
 
     @Transaction
     open suspend fun mergePayee(from: Long, into: Long) {
         movePayee(from, into)
+        movePayeeRules(from, into)
         deletePayee(from)
     }
 
@@ -306,6 +343,8 @@ class Booked(val txnId: Long, val date: LocalDate)
 
 class BatchOfTxn(val txnId: Long, val batchId: Long)
 
+class Printed(val txnId: Long, val text: String)
+
 class PayeeOnStatement(val text: String, val payeeId: Long)
 
 /** An opening balance used to be the one before the first transaction, so that is its date. */
@@ -315,10 +354,10 @@ class DateOpeningBalances : AutoMigrationSpec {
 }
 
 @Database(
-    entities = [Account::class, Checkpoint::class, Category::class, Payee::class, Person::class, Card::class, Txn::class, ImportBatch::class, BankLine::class, Offset::class, Rate::class],
-    version = 7,
+    entities = [Account::class, Checkpoint::class, Category::class, Payee::class, Person::class, Card::class, Txn::class, ImportBatch::class, BankLine::class, Offset::class, Rate::class, Rule::class],
+    version = 8,
     autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3), AutoMigration(from = 3, to = 4), AutoMigration(from = 4, to = 5), AutoMigration(from = 5, to = 6),
-        AutoMigration(from = 6, to = 7, spec = DateOpeningBalances::class)],
+        AutoMigration(from = 6, to = 7, spec = DateOpeningBalances::class), AutoMigration(from = 7, to = 8)],
 )
 @ColumnTypeConverters(Converters::class)
 abstract class ExpenseDb : RoomDatabase() {

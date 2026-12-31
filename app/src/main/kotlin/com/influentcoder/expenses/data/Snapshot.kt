@@ -24,6 +24,7 @@ object Snapshot {
         Field("toAmount", { it.toAmount }) { t, s -> t.copy(toAmount = s?.toLong()) },
         Field("origAmount", { it.origAmount }) { t, s -> t.copy(origAmount = s?.toLong()) },
         Field("origCurrency", { it.origCurrency }) { t, s -> t.copy(origCurrency = s) },
+        Field("autoCategory", { it.autoCategory }) { t, s -> t.copy(autoCategory = s.toBoolean()) },
         Field("note", { it.note }) { t, s -> t.copy(note = s!!) },
         Field("awaiting", { it.awaiting }) { t, s -> t.copy(awaiting = s.toBoolean()) },
         Field("personId", { it.personId }) { t, s -> t.copy(personId = s?.toLong()) },
