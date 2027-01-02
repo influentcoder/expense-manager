@@ -352,6 +352,8 @@ class ScreensTest {
             vm.repo.sampleData()
             val account = vm.repo.currentBook().account(1)!!
             vm.repo.save(account.copy(opening = 50_000, openingDate = today.minusDays(3)))
+            // The sample data is all from this month, which may have only just begun.
+            vm.repo.save(Txn(kind = Kind.EXPENSE, date = today.minusDays(9), accountId = 1, amount = 1_000, note = "Early"))
             vm.repo.record(Checkpoint(accountId = 1, date = today.minusDays(2), balance = vm.repo.ledger(1).first().balanceOn(today.minusDays(2))))
             vm.repo.record(Checkpoint(accountId = 1, date = today, balance = vm.repo.ledger(1).first().balanceOn(today) + 700))
         }
