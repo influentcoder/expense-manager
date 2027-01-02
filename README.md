@@ -71,6 +71,11 @@ Needs JDK 17+ and the Android SDK (platform 37.1, build tools 37).
 ./gradlew testDebugUnitTest   # add -Pscreenshots for PNGs of each screen in app/build/screenshots
 ```
 
+## Website
+
+`docs/` is [expenses.influentcoder.com](https://expenses.influentcoder.com), served by GitHub Pages from `main`. Google's approval of the Drive
+backup depends on its home page and [privacy policy](docs/privacy/index.html).
+
 ## Releasing
 
 The [Release](.github/workflows/release.yml) workflow tests, signs and publishes an APK to GitHub Releases on every

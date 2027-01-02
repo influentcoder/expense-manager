@@ -31,6 +31,7 @@ Conventions:
 - Changing an entity needs a version bump in `ExpenseDb` and a migration: there is real data on a phone.
 - Opening the app and saving must stay instant. Don't put work before the first frame or block saving on the network.
 - The repository is public: never commit real statements or anything taken from them, tests included.
+- `docs/` is the public website with the privacy policy. If the app starts to store, send or ask for something new, update the policy and its date.
 - A push to `main` publishes a release that installs on the phone, so only finished work belongs there.
 
 Commands:
