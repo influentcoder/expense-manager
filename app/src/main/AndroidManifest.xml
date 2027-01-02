@@ -2,6 +2,7 @@
 
     <!-- Needed even for a loopback socket, and to fetch exchange rates. -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
@@ -48,6 +49,11 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Local MCP server through which the user's own AI assistant on this device reads and records expenses"/>
         </service>
+
+        <service
+            android:name=".backup.BackupJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE"/>
 
         <receiver android:name=".mcp.BootReceiver" android:exported="false">
             <intent-filter>

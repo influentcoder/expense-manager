@@ -43,6 +43,9 @@ class Repo(private val dao: ExpenseDao, val prefs: Prefs, scope: CoroutineScope)
     /** Held from reading the book to writing, so that two writers can't both create the same payee or account. */
     private val writing = Mutex()
 
+    /** Runs [block] while nothing else can write, for copying or replacing the whole ledger. */
+    suspend fun <T> exclusively(block: suspend () -> T): T = writing.withLock { block() }
+
     /** Null until the first load. Kept hot for the life of the process, so screens open with data. */
     val book = fresh.stateIn(scope, SharingStarted.Eagerly, null)
 

@@ -21,6 +21,8 @@ Single-module Android app: Kotlin, Compose, Room 3, no DI framework or navigatio
   holds what was dismissed or notified.
 - `Person` and `Card`: a null `personId` is the user ("Me"). A card only points to an account and has no balance; `Txn` keeps its own person,
   so changing a card's holder doesn't change the past. Store at most the last four digits, and never repeat a card number in an error.
+- `backup/`: `BackupFile` is the zip, `Staged` checks and upgrades one in a copy of its own, `Place`s keep them, `Backups` ties them together. A backup copies
+  the whole database, so it needs no list of tables. Only `Backups.restore` replaces data: after a safety copy, in one transaction.
 - `mcp/`: `HttpServer` (loopback HTTP) → `McpHandler` (protocol) → `Tools` (what the AI can do); `McpService` hosts them.
 - `ui/`: `Entry` is the state of the add/edit form.
 
@@ -29,6 +31,10 @@ Conventions:
 - Amounts are `Long` minor units, always positive; `Txn.kind` gives the direction. Use `Money` to convert, never `Double`.
 - Validation failures are `IllegalArgumentException` with a message fit for both the user and an AI client.
 - Changing an entity needs a version bump in `ExpenseDb` and a migration: there is real data on a phone.
+- Every change to what is stored must survive a backup. New tables and columns go into `fillEverything` in the tests; new settings into `Setting`, which
+  says whether backups hold them; anything stored elsewhere (files, another database) has to be added to the backup itself. For a new database version or
+  `BackupFile.FORMAT`, run `./gradlew testDebugUnitTest --tests '*BackupTest' -PrecordBackup` and commit the new file in `src/test/resources/backups`.
+  Never replace or delete an older one: they prove that old backups still restore. If one stops doing so, fix the migration or `Staged`, not the file.
 - Opening the app and saving must stay instant. Don't put work before the first frame or block saving on the network.
 - The repository is public: never commit real statements or anything taken from them, tests included.
 - `docs/` is the public website with the privacy policy. If the app starts to store, send or ask for something new, update the policy and its date.

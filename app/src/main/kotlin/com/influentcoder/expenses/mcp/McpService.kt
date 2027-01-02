@@ -17,6 +17,7 @@ import androidx.core.content.ContextCompat
 import com.influentcoder.expenses.BuildConfig
 import com.influentcoder.expenses.R
 import com.influentcoder.expenses.app
+import com.influentcoder.expenses.backup.BackupJob
 import com.influentcoder.expenses.data.ExpenseDb
 import com.influentcoder.expenses.data.Rates
 import com.influentcoder.expenses.ui.MainActivity
@@ -37,7 +38,7 @@ class McpService : Service() {
         ServiceCompat.startForeground(this, 1, notification(), type)
         if (server == null) {
             try {
-                val handler = McpHandler(Tools(app.repo, getDatabasePath(ExpenseDb.NAME)), BuildConfig.VERSION_NAME) { app.prefs.mcpToken.value }
+                val handler = McpHandler(Tools(app.repo, getDatabasePath(ExpenseDb.NAME), app.backups) { BackupJob.askToConfirm(this) }, BuildConfig.VERSION_NAME) { app.prefs.mcpToken.value }
                 server = HttpServer(PORT) { request ->
                     handler.handle(request).also {
                         // The app itself may not be opened for days, so keep exchange rates current from here too.

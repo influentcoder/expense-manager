@@ -143,6 +143,8 @@ fun ActivityScreen(vm: MainViewModel, book: Book) {
         }
         if (txns.isEmpty()) item(key = "empty") {
             Text("Nothing recorded this month.", Modifier.padding(20.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // Nothing was ever saved here, so this may be a new phone.
+            if (vm.repo.prefs.lastAccount == 0L) TextButton({ vm.open(Tab.Settings); vm.backup = true }, Modifier.padding(horizontal = 8.dp)) { Text("Restore a backup") }
         }
         days.forEach { (day, list) ->
             item(key = day.toString(), contentType = "day") { SectionLabel(dayLabel(day), Modifier.padding(start = 20.dp, top = 12.dp)) }

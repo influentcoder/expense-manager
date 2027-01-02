@@ -18,6 +18,7 @@ Everything stays on the phone, and an AI assistant on the same phone can work wi
 - Subscriptions detected from what you paid, with an alert when a price changes
 - Categories with one level of sub-categories, all editable
 - Monthly breakdown by category
+- Daily backups to Google Drive or a folder, each one checked, with a preview before anything is restored
 - "Add expense" Quick Settings tile
 
 ## AI access
@@ -44,6 +45,8 @@ Any other MCP client that speaks Streamable HTTP works too, with the same URL an
 | `list_imports`, `undo_import` | See past imports and take one back as a whole |
 | `list_payees`, `rename_payee` | Look up, rename and merge |
 | `save_account`, `save_category`, `save_person`, `save_card` | Create, rename, archive |
+| `create_backup`, `list_backups`, `check_backup` | Back up now, and see whether a backup can be restored |
+| `prepare_restore` | Gets a backup ready; you confirm it in the app |
 | `query` | Read-only SQL for anything else |
 
 To import a statement, give the assistant the PDF or CSV ("import ~/storage/downloads/statement.pdf into DBS"). It reads
@@ -59,8 +62,21 @@ Android profiles (say, a work profile), Android 17 blocks the connection.
 ## Data
 
 The ledger is a SQLite database in the app's private storage, included in Android's own backup if you have that
-turned on. The only network request the app makes is for exchange rates, from [frankfurter.dev](https://frankfurter.dev);
-it contains nothing about you.
+turned on. Unless you switch on Google Drive backups, the only network request the app makes is for exchange rates, from
+[frankfurter.dev](https://frankfurter.dev); it contains nothing about you.
+
+### Backups
+
+**Settings → Backup** saves everything once a day to Google Drive, to a folder of your choice, or both; **Save a copy to…** puts a
+single backup anywhere else. Days without changes are skipped. Backups are kept for a year and at least the last three, and only
+those made by the same phone are ever removed. The app notifies you after three days without a successful one, or if a backup has far
+fewer transactions than the one before.
+
+A backup is a zip with the SQLite database, the settings and a description with checksums; the AI access token isn't in it. It has no
+password. Backups of older versions of the app can always be restored in newer ones. Restoring replaces everything, after showing what
+would change and saving a copy of what is there now, and can be undone.
+
+Google Drive works only in a build signed with the key that is registered in the Google Cloud project. Others can use a folder.
 
 ## Building
 

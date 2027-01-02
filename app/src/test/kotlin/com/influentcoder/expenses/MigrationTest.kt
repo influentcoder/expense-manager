@@ -1,6 +1,5 @@
 package com.influentcoder.expenses
 
-import android.database.sqlite.SQLiteDatabase
 import com.influentcoder.expenses.data.Draft
 import com.influentcoder.expenses.data.ExpenseDb
 import com.influentcoder.expenses.data.Kind
@@ -14,16 +13,11 @@ import com.influentcoder.expenses.data.Rule
 import com.influentcoder.expenses.data.RuleDraft
 import com.influentcoder.expenses.data.RowStatus
 import com.influentcoder.expenses.data.StatementRow
-import java.io.File
 import java.time.LocalDate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -37,21 +31,7 @@ import org.robolectric.annotation.Config
 class MigrationTest {
     private val context = RuntimeEnvironment.getApplication()
 
-    private fun create(version: Int, vararg rows: String) {
-        val schema = Json.parseToJsonElement(File("schemas/${ExpenseDb::class.java.name}/$version.json").readText()).jsonObject.getValue("database").jsonObject
-        val file = context.getDatabasePath(ExpenseDb.NAME).apply { parentFile!!.mkdirs() }
-        SQLiteDatabase.openOrCreateDatabase(file, null).use { db ->
-            schema.getValue("entities").jsonArray.map { it.jsonObject }.forEach { e ->
-                val table = e.getValue("tableName").jsonPrimitive.content
-                fun run(sql: String) = db.execSQL(sql.replace("\${TABLE_NAME}", table))
-                run(e.getValue("createSql").jsonPrimitive.content)
-                e["indices"]?.jsonArray?.forEach { run(it.jsonObject.getValue("createSql").jsonPrimitive.content) }
-            }
-            schema.getValue("setupQueries").jsonArray.forEach { db.execSQL(it.jsonPrimitive.content) }
-            rows.forEach(db::execSQL)
-            db.version = version
-        }
-    }
+    private fun create(version: Int, vararg rows: String) = createDatabase(context.getDatabasePath(ExpenseDb.NAME), version, *rows)
 
     @Test fun `version 1 keeps its data and gains payees`() = runBlocking {
         create(

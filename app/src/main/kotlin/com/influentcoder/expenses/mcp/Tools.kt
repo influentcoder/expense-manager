@@ -4,6 +4,7 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.os.CancellationSignal
 import com.influentcoder.expenses.data.Account
+import com.influentcoder.expenses.backup.Backups
 import com.influentcoder.expenses.data.Book
 import com.influentcoder.expenses.data.tripOn
 import com.influentcoder.expenses.data.costOf
@@ -70,7 +71,7 @@ class Tool(
 )
 
 /** What an AI client can do. Names work wherever ids do, and errors say what would have been valid. */
-class Tools(private val repo: Repo, private val dbFile: File) {
+class Tools(private val repo: Repo, private val dbFile: File, backups: Backups, askToConfirm: () -> Unit = {}) {
 
     val instructions = "The user's personal expense ledger, stored on this phone. Call get_overview first: it returns the " +
         "accounts, categories, home currency and today's date. Refer to accounts by name and categories as \"Food\" or " +
@@ -78,7 +79,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
         "spelling. Amounts are decimal strings, always positive; `type` gives the direction. Money that comes back for something spent (a refund, a " +
         "friend's or employer's share) is a reimbursement, not income. Transactions belong to a person, \"Me\" being the user, and " +
         "possibly to a card; several cards can share one account. For a bank statement, use import_statement rather than add_transactions: it " +
-        "can be repeated without adding anything twice, and undone."
+        "can be repeated without adding anything twice, and undone. create_backup saves everything before a large change."
 
     private val all = listOf(
         Tool(
@@ -360,7 +361,7 @@ class Tools(private val repo: Repo, private val dbFile: File) {
                 "archived":{"type":"boolean"}},"additionalProperties":false}""",
             readOnly = false,
         ) { saveCategory(it) },
-    )
+    ) + BackupTools(backups, askToConfirm).all
 
     val definitions: JsonArray = buildJsonArray {
         all.forEach { t ->
@@ -1223,8 +1224,8 @@ private fun Book.findCategory(ref: String, income: Boolean?): Category {
 
 private fun Long.dec(currency: String): String = Money.toDecimal(this, currency).toPlainString()
 
-private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
-private fun JsonObject.need(key: String): String = requireNotNull(str(key)) { "$key is required" }
+internal fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
+internal fun JsonObject.need(key: String): String = requireNotNull(str(key)) { "$key is required" }
 private fun JsonObject.long(key: String): Long? = str(key)?.let { requireNotNull(it.toLongOrNull()) { "$key must be an integer" } }
 private fun JsonObject.bool(key: String): Boolean? = str(key)?.let { requireNotNull(it.toBooleanStrictOrNull()) { "$key must be true or false" } }
 private fun JsonObject.dec(key: String): BigDecimal? = str(key)?.let { requireNotNull(it.toBigDecimalOrNull()) { "$key must be a number like 12.50, got \"$it\"" } }

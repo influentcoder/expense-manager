@@ -55,6 +55,7 @@ fun SettingsScreen(vm: MainViewModel, book: Book) {
     var refunds by remember { mutableStateOf(false) }
     var people by remember { mutableStateOf(false) }
     var imports by remember { mutableStateOf(false) }
+    if (vm.backup) return BackupScreen(vm) { vm.backup = false }
     if (vm.rules) return RulesScreen(vm, book) { vm.rules = false }
     if (imports) return ImportsScreen(vm, book) { imports = false }
     if (people) return PeopleScreen(vm, book) { people = false }
@@ -76,6 +77,8 @@ fun SettingsScreen(vm: MainViewModel, book: Book) {
             { vm.launch { vm.snackbar.showSnackbar(if (Rates.refresh(vm.repo)) "Exchange rates updated" else "Could not reach frankfurter.dev") } },
             detail = { Text(book.ratesDay?.let { "Last updated: ${dayLabel(it)}. Tap to refresh" } ?: "Not downloaded yet. Tap to try now") },
         )
+        Heading("Your data")
+        BackupItem(vm)
         Heading("AI access")
         AiAccess(vm)
     }

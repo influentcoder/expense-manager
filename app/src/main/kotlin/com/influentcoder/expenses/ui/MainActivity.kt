@@ -33,6 +33,8 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.influentcoder.expenses.R
 import com.influentcoder.expenses.app
+import com.influentcoder.expenses.backup.Backups
+import com.influentcoder.expenses.backup.Prepared
 import com.influentcoder.expenses.data.Book
 import com.influentcoder.expenses.data.Money
 import com.influentcoder.expenses.data.Rates
@@ -41,6 +43,7 @@ import com.influentcoder.expenses.data.Rule
 import com.influentcoder.expenses.data.Txn
 import com.influentcoder.expenses.mcp.McpService
 import java.time.LocalDate
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 
 enum class Tab(val label: String, val icon: Int) {
@@ -59,12 +62,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (savedInstanceState == null && intent.action == ACTION_RECURRING) requested.value = ACTION_RECURRING
+        if (savedInstanceState == null) requested.value = intent.action?.takeIf { it == ACTION_RECURRING || it == ACTION_BACKUP }
         setContent {
             ExpensesTheme {
-                val vm = viewModel { MainViewModel(app.repo) }
+                val vm = viewModel { MainViewModel(app.repo, app.backups) }
                 requested.value?.let {
-                    vm.open(if (it == ACTION_RECURRING) Tab.Activity else Tab.Add)
+                    vm.open(when (it) { ACTION_RECURRING -> Tab.Activity; ACTION_BACKUP -> Tab.Settings; else -> Tab.Add })
+                    if (it == ACTION_BACKUP) vm.backup = true
                     if (it == ACTION_RECURRING) vm.page = Page.Recurring
                     requested.value = null
                 }
@@ -75,7 +79,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        intent.action?.takeIf { it == ACTION_ADD || it == ACTION_RECURRING }?.let { requested.value = it }
+        intent.action?.takeIf { it == ACTION_ADD || it == ACTION_RECURRING || it == ACTION_BACKUP }?.let { requested.value = it }
     }
 
     override fun onStart() {
@@ -86,11 +90,12 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val ACTION_ADD = "com.influentcoder.expenses.ADD"
+        const val ACTION_BACKUP = "com.influentcoder.expenses.BACKUP"
         const val ACTION_RECURRING = "com.influentcoder.expenses.RECURRING"
     }
 }
 
-class MainViewModel(val repo: Repo) : ViewModel() {
+class MainViewModel(val repo: Repo, val backups: Backups) : ViewModel() {
     var tab by mutableStateOf(Tab.Add)
         private set
     var draft by mutableStateOf(Entry(lastAccount = repo.prefs.lastAccount))
@@ -119,14 +124,33 @@ class MainViewModel(val repo: Repo) : ViewModel() {
     /** Whether Settings shows the list of rules. */
     var rules by mutableStateOf(false)
 
+    /** Whether Settings shows backups. */
+    var backup by mutableStateOf(false)
+
+    /** What the backup screen is doing, the backup it asks to confirm, and where Google's answer is awaited. Here, as they outlive the screen. */
+    var working by mutableStateOf<String?>(null)
+    var chosen by mutableStateOf<Prepared?>(null)
+    var consent: CompletableDeferred<Intent?>? = null
+
     fun open(t: Tab) {
         edited = null
         rule = null
         rules = false
+        backup = false
         page = null
         trip = null
         account = null
         tab = t
+    }
+
+    /** After everything was replaced, nothing half-entered may refer to what was there before. */
+    fun restored() {
+        edited = null
+        rule = null
+        trip = null
+        account = null
+        whose = Whose.Everyone
+        draft = Entry(lastAccount = repo.prefs.lastAccount)
     }
 
     fun edit(t: Txn) { edited = Entry(t) }
@@ -174,6 +198,8 @@ class MainViewModel(val repo: Repo) : ViewModel() {
         }
     }
 
+    fun tell(message: String) = launch { snackbar.showSnackbar(message) }
+
     private suspend fun offerRule(r: Rule) {
         snackbar.currentSnackbarData?.dismiss()
         val answer = snackbar.showSnackbar("Saved. Always do this for ${r.text.take(40)}?", if (r.id == 0L) "Add rule" else "Change rule", duration = SnackbarDuration.Long)
@@ -183,9 +209,9 @@ class MainViewModel(val repo: Repo) : ViewModel() {
         }
     }
 
-    suspend fun offerUndo(message: String, undo: suspend () -> Unit) {
+    suspend fun offerUndo(message: String, duration: SnackbarDuration = SnackbarDuration.Short, undo: suspend () -> Unit) {
         snackbar.currentSnackbarData?.dismiss()
-        if (snackbar.showSnackbar(message, "Undo", duration = SnackbarDuration.Short) == SnackbarResult.ActionPerformed) undo()
+        if (snackbar.showSnackbar(message, "Undo", duration = duration) == SnackbarResult.ActionPerformed) undo()
     }
 }
 

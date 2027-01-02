@@ -50,7 +50,7 @@ class ScreensTest {
     private lateinit var vm: MainViewModel
 
     @Before fun setUp() {
-        vm = MainViewModel(RuntimeEnvironment.getApplication().app.repo)
+        vm = RuntimeEnvironment.getApplication().app.let { MainViewModel(it.repo, it.backups) }
         runBlocking { vm.repo.fixture() }
     }
 
@@ -427,6 +427,35 @@ class ScreensTest {
         await("Add rule")
     }
 
+    @Test fun `a backup can be looked at, restored and undone`() {
+        show()
+        tap("Activity")
+        tap("Restore a backup")
+        await("Google Drive, every day")
+        await("Save a copy to…")
+        runBlocking { vm.repo.sampleData() }
+        val backup = runBlocking { vm.backups.snapshot().bytes }
+        val before = all().size
+        runBlocking { vm.repo.delete(all().take(3).map { it.id }) }
+        vm.launch { vm.chosen = vm.backups.prepare(backup) }
+        await("Replace everything")
+        shot("restore")
+        tap("Replace my data")
+        awaitCount(before)
+        tap("Undo")
+        awaitCount(before - 3)
+        await("Copies made before")
+        shot("backup")
+
+        // One that an AI client prepared is only a request.
+        runBlocking { vm.backups.propose(vm.backups.prepare(backup, byAi = true)) }
+        tap("Your AI assistant wants to restore a backup")
+        await("3 would come back")
+        tap("Cancel")
+        compose.waitUntil(5_000) { vm.backups.pending.value == null }
+        assertEquals(before - 3, all().size)
+    }
+
     @Test fun `cards, splits, fees, trips and subscriptions`() {
         val today = LocalDate.now()
         runBlocking {
@@ -464,11 +493,12 @@ class ScreensTest {
         await("Edit trip")
         compose.onNodeWithContentDescription("Back").performClick()
         compose.onNodeWithContentDescription("Back").performClick()
+        await("Streamflix went up") // It comes in above the button and moves it.
         tap("Recurring payments")
         await("a month")
         await("Monthly")
         shot("recurring")
-        compose.onNodeWithText("OK").performClick()
+        tap("OK")
         compose.waitUntil(5_000) { compose.waitForIdle(); compose.onAllNodesWithText("went up", substring = true).fetchSemanticsNodes().isEmpty() }
 
         // Changing the amount of a split changes its first part.

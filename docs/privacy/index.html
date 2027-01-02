@@ -23,14 +23,15 @@
 <p>The app stores what you enter or import: accounts, transactions, payees, categories, notes, names of people, card labels with at most the last four digits, and the text of imported bank statement lines. It keeps them in its private storage on your phone. We have no server that receives them.</p>
 
 <h2>Google Drive backup</h2>
-<p>Google Drive backup is optional and off until you connect a Google account. It arrives in an upcoming version of the app. When you use it:</p>
+<p>Google Drive backup is optional and off until you connect a Google account. When you use it:</p>
 <ul>
 <li><strong>Access:</strong> the app asks for the Google Drive permission <code>drive.file</code>, which lets it see, create, change and delete only the files it created itself or that you open with it. It can't see your other files.</li>
 <li><strong>Use:</strong> the app uses this permission only to save, list, check, restore and remove its backups.</li>
-<li><strong>Contents:</strong> a backup contains your records and the app's settings. It goes directly from your phone to your own Google Drive over an encrypted connection. We can't see it.</li>
-<li><strong>Protection:</strong> backup files aren't protected by a password unless the app offers one and you set it. Anyone who can open them in your Drive can read them.</li>
+<li><strong>Account:</strong> the app reads the email address of the account you connect, only to show it in its settings. It stays on your phone.</li>
+<li><strong>Contents:</strong> a backup contains your records, the app's settings and your phone's model. The file name has the date, the phone's model and a code that tells your phones apart. It goes directly from your phone to your own Google Drive over an encrypted connection. We can't see it.</li>
+<li><strong>Protection:</strong> backup files aren't protected by a password. Anyone who can open them in your Drive can read them.</li>
 <li><strong>Retention:</strong> the app removes its automatic backups after one year, but always keeps the three most recent ones.</li>
-<li><strong>Stopping:</strong> disconnect Google Drive in the app, or remove the app's access in your <a href="https://myaccount.google.com/connections">Google Account</a>. Backups already in your Drive stay there until you delete them.</li>
+<li><strong>Stopping:</strong> switch off Google Drive under Settings, Backup in the app, or remove the app's access in your <a href="https://myaccount.google.com/connections">Google Account</a>. Backups already in your Drive stay there until you delete them.</li>
 </ul>
 <p>The app's use and transfer of information received from Google APIs adheres to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements. We don't sell this information, use it for advertising, or use it to train AI models.</p>
 
@@ -39,7 +40,7 @@
 <li><strong>Exchange rates:</strong> the app downloads them from <a href="https://frankfurter.dev">frankfurter.dev</a>. The request contains none of your records, but like any internet request it reveals your IP address to that service.</li>
 <li><strong>AI assistant:</strong> if you switch on the MCP server, an assistant on the same phone that has your access token can read and change your records. What it reads may be sent to the company behind that assistant, under that company's privacy policy. This is off by default.</li>
 <li><strong>Android's own backup:</strong> if it is turned on in your phone's settings, Android may include the app's data in your device backup. Google's privacy policy applies to it.</li>
-<li><strong>Files you export:</strong> a backup that you save to a folder or another app is under your control from then on.</li>
+<li><strong>Backups outside Google Drive:</strong> you can have the app save backups to a folder you choose, every day or once. In a folder with daily backups, it removes its own after one year, as in Google Drive. If the folder belongs to another app, such as a cloud service, that app's privacy policy applies.</li>
 </ul>
 
 <h2>Sharing</h2>

@@ -60,6 +60,8 @@ android {
             it.systemProperty("robolectric.graphicsMode", "NATIVE")
             // `-Pscreenshots` writes PNGs of the main screens to app/build/screenshots.
             if (project.hasProperty("screenshots")) it.systemProperty("roborazzi.test.record", "true")
+            // `-PrecordBackup` stores the sample backup of a new database version, see BackupTest.
+            if (project.hasProperty("recordBackup")) it.systemProperty("recordBackup", "true")
             // `-Pserve=<seconds>` keeps a seeded MCP server up so a real client can be pointed at it.
             project.findProperty("serve")?.let { s -> it.systemProperty("serve", s) }
         }
@@ -80,6 +82,7 @@ dependencies {
     implementation(libs.coroutines.android)
     implementation(libs.json)
     implementation(libs.profileinstaller)
+    implementation(libs.play.auth) // Only to get into the user's Google Drive.
 
     testImplementation(platform(libs.compose.bom))
     testImplementation(libs.robolectric)
